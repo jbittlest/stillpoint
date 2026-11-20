@@ -205,6 +205,23 @@ costs +30-46 % analysis time. Its cost is ~26-34 ms per frame, so the pre-flight
 gravity is 6-10 deg off in turns). The composed per-camera-default scoreboard is `work/gate/v6/scoreboard.md`
 (`scripts/compose_scoreboard.py`).
 
+### 4.3 Engine v7 (2026-11-19): gyro health, jump guard
+
+| option | default | what | where |
+|---|---|---|---|
+| `gyro_repair`, `gyro_overrides` | **on** (checks O4 Pro / O4 only) | false single-axis gyro bursts of the TDK ICM-40609-D (2026 O4 Air Unit Pro, O4 / O4 Lite) and the camera's tau ~12.5 s fusion pull-back are detected on the 1 kHz camera-frame attitude and repaired before anything uses it (impulse >= 60 deg/s off a 61 ms running median on ONE axis, purity 0.6, 2-25 ms, >= 0.25 deg; bursts merged across 80 / 120 ms; straight-line replacement; pull-back removed; rates integrated back on the same samples). A healthy clip is returned unchanged (same object, plan byte-identical). `report.json['gyro_health']` = `gyrohealth.health_summary` (status `healthy` / `false_bursts_repaired` / `not_checked`, message, n_bursts, bursts_per_min, false_rotation_deg_total, max_burst_deg, worst[5], repaired) + `bursts` (<= 200); `app_bridge.summarize()['gyro_health']` for the app card | `gyrohealth.py` |
+| `jump_guard`, `jump_guard_overrides` | off | on the final plan (after mesh, before fill): candidates = ISOLATED one-frame events the plan imposes on the view (gyro + correction events of the centre-row virtual->camera rotation, mesh mean-offset steps; >= 2.5x the median event over +-10 pairs), measured on 960-px previews (+-2 pairs); a spike the image refutes (trusted, >= 3 MAD, aligned with and <= 1.5x the plan's event + 0.3 px) is rotated back from the next frame on (row matrices M @ Exp(-eps), raised-cosine fade over 0.6 s), re-measured, reverted if it did not shrink below 0.7x. `report.json['jump_guard']` | `jumpguard.py` |
+
+Evidence (1080p ProRes A/B renders of the cached v6 plans, same judge; details in STATUS.md, 2026-11-19 engine v7): O4 Pro 0004 and
+0003 attitude show NO false bursts (0 at 60 and at 40 deg/s; the de-duplicated 0004 stream's largest one-axis departure
+is 89 deg/s, never 2 ms wide with >= 0.25 deg), so the repair is a no-op on Jimmy's unit; on 0004 attitude with 40
+injected o4fix-style bursts + pull-back it finds 39-40 (0 false positives on the clean stream) and the per-frame false
+rotation p99/max drops 0.31-1.79 / 11.3-11.9 deg -> 0.001-0.005 / 0.03-0.49 deg. The jump guard stays off: OA4 0012
+gives 0 fixes (its SP-only jumps are scale / rolling-shutter type, which a rotation cannot remove), DJI_0027 fast
+flight 0 (preview confidence 0.1-0.3), and on DJI_0028 38-58 an unisolated version fixed the judge's 1.6 px roll jump
+but its neighbours in the same 15-20 Hz vibration then stood out (jumps 3 -> 4, calm +19 %; with mesh 4 -> 2, calm
++6 %), hence the isolation test, after which no gate window has a candidate left to fix.
+
 ## 5. Evaluation (M1 gate)
 
 Clips/windows (same as `work/baseline/baseline_table.md`): DJI_0025 15–40 s, DJI_0028 8–33 s,

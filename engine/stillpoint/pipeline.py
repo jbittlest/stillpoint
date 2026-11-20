@@ -236,6 +236,15 @@ class AnalyzeParams:
                                          # extra preview+tracking passes over the clip. Off by default: see mesh.py /
                                          # the workstream-A report for the A/B on the scoreboard windows
     mesh_overrides: dict = field(default_factory=dict)   # MeshParams fields
+    # ---- engine v7
+    gyro_repair: bool = True             # gyro health (gyrohealth.py): detect false single-axis gyro bursts + the
+                                         # fusion pull-back (O4 Pro / O4 ICM-40609-D defect) and repair them before
+                                         # anything uses the attitude; report.json['gyro_health'] (app card). Only
+                                         # cameras in GyroHealthParams.cameras are checked; a healthy clip is unchanged
+    gyro_overrides: dict = field(default_factory=dict)   # GyroHealthParams fields
+    jump_guard: bool = False             # jump guard (jumpguard.py) on the final plan: measure the plan's own one-frame
+                                         # events on previews and rotate back the ones the image refutes
+    jump_guard_overrides: dict = field(default_factory=dict)   # JumpGuardParams fields
     verbose: bool = True
 
 
@@ -250,7 +259,7 @@ class _Progress:
     Stage weights ~ measured share of the run time (M2/v3 runs): the measurement passes dominate."""
     WEIGHTS = (('telemetry', 0.02), ('calibration', 0.03), ('decode', 0.0), ('crop', 0.05), ('path', 0.015),
                ('measure0', 0.375), ('fold1', 0.03), ('measure1', 0.33), ('fold2', 0.02), ('measure2', 0.05),
-               ('final', 0.03), ('fill', 0.0), ('mesh', 0.0), ('quality', 0.08), ('write', 0.01))
+               ('final', 0.03), ('fill', 0.0), ('mesh', 0.0), ('jumpguard', 0.0), ('quality', 0.08), ('write', 0.01))
 
     def __init__(self, fn: Optional[ProgressFn], cancel: Optional[CancelFn]):
         self.fn, self.cancel = fn, cancel
@@ -1479,6 +1488,16 @@ def _analyze(video, out_dir, prm: AnalyzeParams, pg: _Progress, job) -> dict:
     t0 = time.perf_counter()
     tel = load_telemetry(video, cache_dir=prm.telemetry_cache or cache_dir())
     T['telemetry_s'] = time.perf_counter() - t0
+    gyro_rep = dict(checked=False, status='not_checked', reason='gyro_repair off')
+    if prm.gyro_repair and not tel.eis_baked:
+        from .gyrohealth import GyroHealthParams, repair_telemetry
+        try:
+            tel, gyro_rep = repair_telemetry(tel, GyroHealthParams(**(prm.gyro_overrides or {})))
+        except Exception as e:  # noqa: BLE001 - never lose an analysis to the health check: keep the attitude
+            gyro_rep = dict(checked=False, status='error', error=repr(e)[:300])
+        if gyro_rep.get('checked'):
+            _log(prm, f'gyro health: {gyro_rep.get("n_bursts", 0)} false bursts'
+                      + (', repaired' if gyro_rep.get('repaired') else ''))
     if tel.eis_baked:
         raise NotImplementedError(f'{video}: in-camera EIS is baked into the picture; the gyro no longer '
                                   'describes the pixels. Stillpoint needs EIS-off footage.')
@@ -1913,6 +1932,32 @@ def _analyze(video, out_dir, prm: AnalyzeParams, pg: _Progress, job) -> dict:
             T['mesh_s'] = time.perf_counter() - tmsh
             pg('mesh', 1.0, 'mesh residual done')
 
+        # ---- jump guard (jumpguard.py): one-frame events of the final plan that the image refutes
+        jg_rep = None
+        if prm.jump_guard and F >= 30:
+            pg('jumpguard', 0.0, 'jump guard')
+            tjg = time.perf_counter()
+            try:
+                from .jumpguard import JumpGuardParams, jump_guard_plan
+                n_m = [0]
+
+                def _jg_measure(pl, recs):
+                    n_m[0] += 1
+                    r_, _ = measure_plan(pl, video, prm.preview_width, prm.workers, records=recs, stream=stream,
+                                         executor=pool, cancel=pg.cancel_fn, params=res_prm,
+                                         prefetch=rplan['prefetch'])
+                    pg('jumpguard', min(0.5 * n_m[0], 0.95), f'jump guard pass {n_m[0]}')
+                    return _dense(r_, F)
+                plan, jg_rep = jump_guard_plan(plan, _jg_measure, fs, JumpGuardParams(**(prm.jump_guard_overrides or {})),
+                                               segments=tel.segments, log=lambda m_: _log(prm, m_))
+            except (InterruptedError, AnalysisCancelled):
+                raise
+            except Exception as e:  # never lose an analysis to the guard: the unguarded plan stands
+                jg_rep = dict(error=repr(e))
+                _log(prm, f'jump guard failed: {e!r}')
+            T['jumpguard_s'] = time.perf_counter() - tjg
+            pg('jumpguard', 1.0, 'jump guard done')
+
         # ---- independent quality report (eval's estimator on the original vs the final plan)
         quality = None
         _trim()
@@ -2022,7 +2067,7 @@ def _analyze(video, out_dir, prm: AnalyzeParams, pg: _Progress, job) -> dict:
                         max_violation_px=info['max_violation_px'], n_frames_violating=info['n_frames_violating'],
                         horizon=info.get('horizon')),
             closed_loop=rep_cl, quality=quality, timings=T, plan=plan_path, fill=fill_rep, synth_blur=synth,
-            mesh=mesh_rep,
+            mesh=mesh_rep, jump_guard=jg_rep, gyro_health=_gyro_health(gyro_rep, jg_rep),
             resources=dict(work_dir=job.dir, frame_buffer_mb=T.get('frame_buffer_mb'),
                            pool_workers=getattr(pool, 'n_workers', 0), plan=rplan,
                            path_solver=dict(process=bool(use_proc and solver['ok']), solves=solver['n'],
@@ -2049,6 +2094,22 @@ def _analyze(video, out_dir, prm: AnalyzeParams, pg: _Progress, job) -> dict:
             stream.close()
         if memw is not None:
             memw.close()
+
+
+def _gyro_health(gyro_rep: dict, jg_rep: Optional[dict] = None) -> dict:
+    """report.json['gyro_health']: the app-facing card (gyrohealth.health_summary) + the raw burst list."""
+    from .gyrohealth import health_summary
+    try:
+        vis = None
+        if jg_rep and not jg_rep.get('error'):
+            vis = dict(jump_guard_candidates=jg_rep.get('n_candidates'), jump_guard_fixed=jg_rep.get('n_fixed'))
+        out = health_summary(gyro_rep, vis)
+    except Exception as e:  # noqa: BLE001
+        out = dict(status='error', error=repr(e)[:300])
+    out['bursts'] = (gyro_rep.get('bursts') or [])[:200]
+    if gyro_rep.get('error'):
+        out['error'] = gyro_rep['error']
+    return out
 
 
 def _write_synth_blur(prm: AnalyzeParams, tel: Telemetry, q_fn, plan: Plan, frames: np.ndarray,

@@ -340,9 +340,10 @@ def test_o4p_held_stream_is_deduplicated():
     picture model (beta 0.5, c_pic 0) and the metadata readout."""
     from eval.footage import BASE
     from stillpoint.telemetry import O4P_HOLD_SAMPLE_DELAY_S
+    from conftest import footage_local
     p = os.path.join(BASE, 'DJI_20260925151512_0004_D.MP4')
-    if not os.path.exists(p):
-        pytest.skip(f'missing clip {p}')
+    if not footage_local(p):
+        pytest.skip(f'clip not on this disk (missing or an iCloud placeholder): {p}')
     tel = load_telemetry(p, cache_dir=None)
     assert tel.camera == 'DJI O4 Pro' and tel.has_highrate
     assert abs(tel.imu_rate - 1000.0) < 0.01

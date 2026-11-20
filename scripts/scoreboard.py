@@ -82,6 +82,8 @@ AN_CACHE = os.path.join(SB, 'analyses')
 WIN_CACHE = os.path.join(SB, 'wincache')                 # scored windows, keyed by engine content / params / codec ...
 FILL_ART_MAX_FRAMES = 720                                # fill artifacts: first 12 s of each window (time bound)
 MIN_FREE_GB = 25.0                                       # never let a render push the data volume below this
+RENDER_BPP = 1.1                                         # ProRes bytes / pixel / frame for the disk check (measured
+                                                         # 0.43 at 4K on the v6 gate windows; 1.1 is conservative)
 V6_DEFAULT_SB = os.path.join(MAIN, 'work', 'gate', 'v6', 'default', 'scoreboard.json')   # ProRes reference run
 BASE_NOGF = os.path.join(SB, 'base')                     # original-video measurements of the OA4 / O4 windows
 OLD_BASE_NOGF = os.path.join(SCR, 'gatev4', 'eval', 'base')   # gate v4 (2026-09-28) cache, reused when still valid
@@ -550,7 +552,7 @@ def est_render_gb(plan, n, codec):
             ow, oh = struct.unpack_from('<II', fh.read(32), 24)
     except (OSError, struct.error):
         ow, oh = 3840, 2880
-    return ow * oh * n * (1.1 if codec == 'prores' else 0.05) / 1e9
+    return ow * oh * n * (RENDER_BPP if codec == 'prores' else 0.05) / 1e9
 
 
 def wait_for_disk(need_gb, what, max_wait_s=1800):
@@ -1309,6 +1311,7 @@ def select_windows(spec):
 
 
 def main():
+    global MIN_FREE_GB, RENDER_BPP
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--engine', required=True, help='engine checkout root (has engine/stillpoint and shaders/)')
     ap.add_argument('--windows', default='all', help='groups (all,o3,o3gate,o3heldout,oa4,o4) and/or CLIP:S-E')
@@ -1339,8 +1342,16 @@ def main():
     ap.add_argument('--force', action='store_true', help='re-render + re-score windows even when a result exists '
                                                          '(this run or the machine-wide window cache)')
     ap.add_argument('--keep-renders', action='store_true')
+    ap.add_argument('--min-free-gb', type=float, default=None, help=f'disk floor kept free besides the render '
+                    f'(default {MIN_FREE_GB:g} GB)')
+    ap.add_argument('--render-bpp', type=float, default=None, help=f'ProRes bytes/pixel/frame assumed by the disk '
+                    f'check (default {RENDER_BPP:g}; measured ~0.43)')
     ap.add_argument('--report-only', action='store_true', help='only rebuild scoreboard.{json,md} from finished windows')
     a = ap.parse_args()
+    if a.min_free_gb is not None:
+        MIN_FREE_GB = float(a.min_free_gb)
+    if a.render_bpp is not None:
+        RENDER_BPP = float(a.render_bpp)
     a.jobs = max(1, min(3, a.jobs))
     _NOISE_CODEC[0] = a.codec
     out_dir = os.path.abspath(a.out)

@@ -828,6 +828,7 @@ _NATIVE_STAGES = {
     'path': ('path', 'Smoothing the path'), 'fold': ('path', 'Refining the path'), 'final': ('path', 'Final path'),
     'measure': ('measure', 'Measuring jitter'), 'quality': ('quality', 'Checking the result'),
     'fill': ('measure', 'Planning the border fill'), 'mesh': ('measure', 'Measuring micro-jitter'),
+    'jumpguard': ('measure', 'Checking for single-frame jumps'),
     'write': ('finalize', 'Writing plan'), 'done': ('finalize', 'Writing plan'),
 }
 # user-facing sub-messages (the engine's own messages are for logs)
@@ -838,6 +839,7 @@ _NATIVE_MESSAGES = {
     'final': 'Solving the final path', 'quality': 'Measuring original vs stabilized, independently of the loop',
     'fill': 'Choosing neighbouring frames for the corners (Full-frame fill)',
     'mesh': 'Tracking the picture for the micro-jitter mesh (Max quality)',
+    'jumpguard': 'Checking the plan for single-frame jumps the picture does not show',
     'write': 'Writing the plan', 'done': 'Writing the plan',
 }
 
@@ -1248,7 +1250,7 @@ def summarize(video: str, analysis_dir: str, report: Optional[dict] = None) -> d
     # the closed loop grades itself (vision residual on its own output): label it so, never as the result
     s['final_method'] = 'closed-loop residual (self-measured)'
     for k, fn in (('timecal', timecal_summary), ('fill', fill_summary), ('mesh', mesh_summary),
-                  ('horizon', horizon_summary)):
+                  ('horizon', horizon_summary), ('gyro_health', gyro_health_summary)):
         v = fn(report)
         if v is not None:
             s[k] = v
@@ -1261,6 +1263,17 @@ def summarize(video: str, analysis_dir: str, report: Optional[dict] = None) -> d
             s['quality_error'] = str(rq['error'])[:300]
         s['quality_unparsed_keys'] = sorted(rq.keys())[:40]
     return _clean(s)
+
+
+def gyro_health_summary(report: dict) -> Optional[dict]:
+    """report['gyro_health'] (engine v7, gyrohealth.py) -> the 'Gyro health' card: status, message, burst counts and
+    the worst bursts (time s, axis, deg). None when the camera was not checked (only O4 Pro / O4 are)."""
+    g = report.get('gyro_health')
+    if not isinstance(g, dict) or not g.get('checked'):
+        return None
+    keys = ('status', 'message', 'camera', 'n_bursts', 'bursts_per_min', 'false_rotation_deg_total', 'max_burst_deg',
+            'repaired', 'max_attitude_change_deg', 'worst', 'vision')
+    return {k: g[k] for k in keys if k in g}
 
 
 def _fnum(v) -> Optional[float]:

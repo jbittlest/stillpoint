@@ -14,7 +14,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 swiftc $OPT -swift-version 5 -parse-as-library -target arm64-apple-macos14.0 \
     -framework SwiftUI -framework AVFoundation -framework Metal -framework CoreImage -framework AppKit \
-    Sources/*.swift -o "$APP/Contents/MacOS/Stillpoint"
+    Sources/*.swift ../renderer/ExportShared.swift ../renderer/DJIMeta.swift -o "$APP/Contents/MacOS/Stillpoint"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 # Remember where the engine lives (EngineConfig.defaultPath), so builds made elsewhere (BUILD_DIR) still find it.
 /usr/libexec/PlistBuddy -c "Add :StillpointEngineRoot string $(cd ../.. && pwd)" "$APP/Contents/Info.plist"

@@ -63,7 +63,7 @@ struct AnalysisSection: View {
             } else if clip.isAnalyzed, let s = clip.manifest?.summary {
                 VStack(alignment: .leading, spacing: 10) {
                     if let f = clip.failure { FailurePanel(clip: clip, info: f) }
-                    JitterReadout(summary: s, params: clip.manifest?.params)
+                    JitterReadout(summary: s, params: clip.manifest?.params, gyroHealth: clip.gyroHealth)
                 }
             } else if let f = clip.failure {
                 VStack(alignment: .leading, spacing: 10) {
@@ -328,6 +328,7 @@ struct StageSteps: View {
 struct JitterReadout: View {
     let summary: JitterSummary
     var params: AnalysisParams? = nil
+    var gyroHealth: GyroHealth? = nil
 
     var body: some View {
         if let q = summary.quality, !q.metrics.isEmpty { independent(q) } else { selfMeasured }
@@ -370,6 +371,7 @@ struct JitterReadout: View {
                     if let c = q.coverageFrac { row("Measured on", "\(Int((c * 100).rounded()))% of the clip (sampled)") }
                     optionRows
                 }
+                if let g = gyroHealth { GyroHealthRow(g: g) }
                 if let t = summary.timecal { TimingReadout(t: t) }
                 Rectangle().fill(Theme.hairline).frame(height: 1)
                 Text("\(q.units ?? "px @1080p"). Method: \(q.method ?? "not reported by the engine").")
@@ -404,6 +406,7 @@ struct JitterReadout: View {
                     }
                     optionRows
                 }
+                if let g = gyroHealth { GyroHealthRow(g: g) }
                 if let t = summary.timecal { TimingReadout(t: t) }
                 Rectangle().fill(Theme.hairline).frame(height: 1)
                 (Text(summary.qualityError.map { "Independent check unavailable: \($0). " }
@@ -789,49 +792,138 @@ struct OptionRow: View {
     }
 }
 
-// MARK: - Export
+// Export: Export.swift
 
-struct ExportSection: View {
-    @EnvironmentObject var model: AppModel
-    @ObservedObject var clip: Clip
-
+/// "Gyro health": the engine's gyro-health block from report.json (only when present; see GyroHealth).
+struct GyroHealthRow: View {
+    let g: GyroHealth
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                SectionLabel(text: "Export")
-                let n = model.analyzedClips.count
-                if n > 1 {
-                    Button("Export all \(n)") { model.export(model.analyzedClips) }
-                        .buttonStyle(.plain).font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.accent)
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: icon).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(color)
+                .frame(width: 14).padding(.top, 1)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text("Gyro health").font(.system(size: 11.5)).foregroundStyle(Theme.text3)
+                    Spacer()
+                    if let s = g.status {
+                        Text(s.replacingOccurrences(of: "_", with: " ").capitalizedFirst).font(.system(size: 11.5, weight: .medium)).foregroundStyle(color)
+                    }
+                }
+                if let m = g.message {
+                    Text(m).font(.system(size: 11)).foregroundStyle(Theme.text2).fixedSize(horizontal: false, vertical: true)
+                }
+                ForEach(g.rows.indices, id: \.self) { i in
+                    HStack {
+                        Text(g.rows[i].0).font(.system(size: 11)).foregroundStyle(Theme.text3)
+                        Spacer()
+                        Text(g.rows[i].1).font(.system(size: 11).monospacedDigit()).foregroundStyle(Theme.text2).lineLimit(1)
+                    }
                 }
             }
-            SPSegmented(options: ExportPreset.allCases.map { ($0, $0.short) }, selection: $model.preset, height: 28)
-            Text(model.preset.detail).font(.system(size: 11)).foregroundStyle(Theme.text3)
-                .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 8) {
-                Image(systemName: "folder.fill").font(.system(size: 12)).foregroundStyle(Theme.accent.opacity(0.9))
-                Text(abbreviated(model.outputFolder.path)).font(.system(size: 12)).foregroundStyle(Theme.text2)
-                    .lineLimit(1).truncationMode(.middle)
-                Spacer(minLength: 4)
-                Button("Change…") { model.chooseOutputFolder() }.buttonStyle(SecondaryButtonStyle())
-            }
-            .padding(.leading, 10).padding(.trailing, 4).padding(.vertical, 4)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.black.opacity(0.25)))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.hairline))
-            Button { model.export([clip]) } label: {
-                HStack(spacing: 6) { Image(systemName: "square.and.arrow.up"); Text("Export Clip") }
-            }
-            .buttonStyle(PrimaryButtonStyle(enabled: clip.isAnalyzed))
-            .disabled(!clip.isAnalyzed)
-            if !clip.isAnalyzed {
-                Text("Analyze the clip first.").font(.system(size: 11)).foregroundStyle(Theme.text3)
-            }
         }
+        .help("From the engine's report (report.json): checks of the gyro data itself, e.g. false bursts some O4 Pro units record under motor vibration.")
     }
-
-    private func abbreviated(_ p: String) -> String {
-        let home = NSHomeDirectory()
-        return p.hasPrefix(home) ? "~" + p.dropFirst(home.count) : p
+    private var icon: String {
+        switch g.level { case "good": return "checkmark.seal"; case "bad": return "xmark.octagon"; case "warn": return "exclamationmark.triangle"; default: return "waveform.path.ecg" }
+    }
+    private var color: Color {
+        switch g.level { case "good": return Theme.good; case "bad": return Theme.bad; case "warn": return Theme.warn; default: return Theme.text2 }
     }
 }
 
+// MARK: - Batch
+
+/// Inspector for 2+ picked clips: what the batch will do, the export options, one button.
+struct BatchInspector: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        let cs = model.batchClips
+        let toAnalyze = cs.filter { $0.probe?.supported != false && !($0.isAnalyzed && !$0.settingsChanged) }
+        let unsupported = cs.filter { $0.probe?.supported == false }
+        AdaptiveScroll {
+            VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("\(cs.count) clips selected").font(.system(size: 15, weight: .semibold))
+                    Text("⌘-click adds or removes a clip, ⇧-click picks a range.").font(.system(size: 11)).foregroundStyle(Theme.text3)
+                }
+                Card(padding: 14) {
+                    VStack(alignment: .leading, spacing: 7) {
+                        fact("To analyze (current settings)", "\(toAnalyze.count)")
+                        fact("Ready to export", "\(cs.count - toAnalyze.count - unsupported.count)")
+                        if !unsupported.isEmpty { fact("Skipped", "\(unsupported.count) not supported (EIS on / no gyro)") }
+                        let est = toAnalyze.compactMap { model.preflight($0)?.estimate }.reduce(0, +)
+                        if est > 0 { fact("Analysis time", "≈ \(Fmt.approx(est))") }
+                        let dur = cs.compactMap { $0.probe?.durationS }.reduce(0, +)
+                        if dur > 0 { fact("Footage", Fmt.duration(dur)) }
+                    }
+                }
+                VStack(alignment: .leading, spacing: 12) {
+                    SectionLabel(text: "Export options")
+                    SPSegmented(options: ExportPreset.allCases.map { ($0, $0.short) }, selection: $model.preset, height: 28)
+                    ExportOptionsGroup(srcFps: cs.first?.probe?.fps ?? 59.94)
+                }
+                let running = model.batch?.isRunning == true
+                Button { model.runBatch(cs) } label: {
+                    HStack(spacing: 6) { Image(systemName: "square.stack.3d.down.forward"); Text("Analyze & Export \(cs.count) Clips") }
+                }
+                .buttonStyle(PrimaryButtonStyle(enabled: !running && !cs.isEmpty))
+                .disabled(running || cs.isEmpty)
+                if running { Text("A batch is running — see the sidebar.").font(.system(size: 11)).foregroundStyle(Theme.text3) }
+                if let b = model.batch { BatchItemList(batch: b) }
+            }
+            .padding(.horizontal, 18).padding(.top, 20).padding(.bottom, 20)
+        }
+        .background(Theme.panel)
+    }
+
+    private func fact(_ k: String, _ v: String) -> some View {
+        HStack {
+            Text(k).font(.system(size: 11.5)).foregroundStyle(Theme.text3)
+            Spacer()
+            Text(v).font(.system(size: 11.5).monospacedDigit()).foregroundStyle(Theme.text2)
+        }
+    }
+}
+
+struct BatchItemList: View {
+    @ObservedObject var batch: BatchRun
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            SectionLabel(text: batch.isRunning ? "Batch" : "Last batch")
+            ForEach(batch.items) { it in BatchItemRow(batch: batch, item: it) }
+        }
+    }
+}
+
+struct BatchItemRow: View {
+    @ObservedObject var batch: BatchRun
+    @ObservedObject var item: BatchRun.Item
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: icon).font(.system(size: 11, weight: .semibold)).foregroundStyle(color).frame(width: 14)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.clip.displayName).font(.system(size: 11.5, weight: .medium)).lineLimit(1)
+                Text(batch.status(item)).font(.system(size: 10.5).monospacedDigit()).foregroundStyle(Theme.text3).lineLimit(2)
+            }
+        }
+    }
+    private var icon: String {
+        switch item.state {
+        case .done: return "checkmark.circle.fill"
+        case .failed: return "exclamationmark.triangle.fill"
+        case .skipped, .cancelled: return "minus.circle"
+        case .analyzing: return "waveform.path"
+        case .exporting: return "square.and.arrow.up"
+        case .waiting: return "clock"
+        }
+    }
+    private var color: Color {
+        switch item.state {
+        case .done: return Theme.good
+        case .failed: return Theme.bad
+        case .analyzing, .exporting: return Theme.accent
+        default: return Theme.text3
+        }
+    }
+}

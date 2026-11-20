@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Stillpoint — gyro stabilization without the micro-jitter</title>
-<meta name="description" content="Stillpoint is a gyro + vision video stabilizer for DJI O3, O4, Avata and Osmo Action 4 footage. It removes the micro-jitter and jello Gyroflow leaves behind, and runs in your browser.">
+<meta name="description" content="Stillpoint is a gyro + vision video stabilizer for DJI O3, O4, Avata and Osmo Action 4 footage. It targets the micro-jitter and jello other gyro stabilizers leave behind, and runs in your browser.">
 <meta name="theme-color" content="#0b0c0e">
 <meta property="og:type" content="website">
 <meta property="og:title" content="Stillpoint — gyro stabilization without the micro-jitter">
@@ -245,12 +245,12 @@ footer a{color:var(--ink2)}
     <div class="media-card reveal" style="--ar:1920/540">
       <video src="media/gf_0034.mp4" poster="media/gf_0034.jpg" muted loop playsinline preload="metadata" data-autoplay></video>
     </div>
-    <div class="caption reveal"><span><b>DJI O3 · clip 0034.</b> 2× centre crops. Left: a Gyroflow 1.6 render. Right: Stillpoint, same clip, same crop.</span><span>Watch the fine texture: one side shimmers, the other doesn't.</span></div>
+    <div class="caption reveal"><span><b>DJI O3 · clip 0034.</b> 2× centre crops. Left: a Gyroflow 1.6.3 render. Right: Stillpoint, same clip, same crop.</span><span>Watch the fine texture: one side shimmers, the other doesn't.</span></div>
 
     <div class="stat-row">
-      <div class="stat reveal"><div class="n">10<small>/10</small></div><p>test windows where Stillpoint has less high-frequency jitter than Gyroflow (5 DJI O3 clips, 2 windows each).</p></div>
-      <div class="stat reveal"><div class="n">1.5–7.5<small>×</small></div><p>less micro-jitter than Gyroflow on calm cruising frames. Median residual: 0.14 px at 1080p.</p></div>
-      <div class="stat reveal"><div class="n">±0.8<small>pts</small></div><p>the most Stillpoint's crop differs from Gyroflow's on the main windows. The extra stability doesn't come from a tighter crop.</p></div>
+      <div class="stat reveal"><div class="n">10<small>/10</small></div><p>test windows where Stillpoint has less high-frequency jitter than Gyroflow 1.6.3 (5 DJI O3 clips, 2 windows each).</p></div>
+      <div class="stat reveal"><div class="n">1.9–6.7<small>×</small></div><p>less micro-jitter than Gyroflow 1.6.3 on calm cruising frames. Median residual: 0.14 px at 1080p.</p></div>
+      <div class="stat reveal"><div class="n">−0.4 to +4.9<small>pts</small></div><p>of the frame Stillpoint keeps compared with Gyroflow's crop on the main windows. The extra stability doesn't come from a tighter crop.</p></div>
     </div>
   </div>
 </section>
@@ -271,11 +271,11 @@ footer a{color:var(--ink2)}
       <div class="step reveal"><div class="k">03</div><h3>Exposure-aware</h3>
         <p>At slower shutter speeds each row sees the vibration averaged over its exposure. Stillpoint averages the camera orientation over the same window, so it corrects the motion the sensor actually recorded rather than a single instant of it.</p></div>
       <div class="step reveal"><div class="k">04</div><h3>Crop-constrained smoothing</h3>
-        <p>The camera path is solved as a convex optimization that keeps every output corner inside the source image. You choose the crop, and you get the smoothest path that fits it, with no black borders and nothing guessed at the edges.</p></div>
+        <p>The camera path is solved as a convex optimization that keeps every output corner inside the source image. You choose the crop, and you get the smoothest path that fits it, with no black borders. On the O3, full-frame fill is on by default: where the path needs a little more room, the corners are filled in from neighbouring frames. That's synthesised picture, at most 0.16 % of the pixels on average, and it can be turned off.</p></div>
       <div class="step reveal"><div class="k">05</div><h3>A vision check</h3>
         <p>A second, image-based pass measures the rotation that's still left in low-resolution previews. It folds corrections back in one second at a time, and only where the next measurement confirms they helped. It's used for the O3, where the gyro is band-limited, and off for the Osmo Action 4 at 1 kHz.</p></div>
       <div class="step reveal"><div class="k">+</div><h3>Measured, not eyeballed</h3>
-        <p>Every change is scored with a no-reference jitter metric that tracks image motion in the rendered video itself: high-frequency RMS, 8–30 Hz roll, jello, single-frame jumps and crop footprint, compared window by window against the raw clip and a Gyroflow render.</p></div>
+        <p>Every change is scored with a no-reference jitter metric that tracks image motion in the rendered video itself: high-frequency RMS, 8–30 Hz roll, jello, single-frame jumps and crop footprint, compared window by window against the raw clip and a Gyroflow 1.6.3 render.</p></div>
     </div>
   </div>
 </section>
@@ -286,7 +286,8 @@ footer a{color:var(--ink2)}
     <div class="reveal">
       <p class="eyebrow">Results</p>
       <h2>The numbers, including the bad ones.</h2>
-      <p class="lede">Five DJI O3 clips, each with a main window and a held-out window, measured the same way against the raw footage and Gyroflow 1.6 renders. The values are residual image motion in pixels at 1080p. Lower is better.</p>
+      <p class="lede">Five DJI O3 clips, each with a main window and a held-out window, measured the same way against the raw footage and Gyroflow 1.6.3 renders (Default smoothing, Dynamic zoom). Stillpoint uses its O3 defaults (engine v6, full-frame fill on); every window is rendered to ProRes so the scores repeat exactly. The values are residual image motion in pixels at 1080p. Lower is better.</p>
+      <p class="lede" style="font-size:clamp(15px,1.6vw,17px)"><b>About Gyroflow 1.7.0.</b> Gyroflow 1.7.0 (released 7 Nov 2026) added Optical correction, a vision-based correction of the gyro data, and Optimal path, a whole-clip smoother under a crop limit: the same kinds of idea as Stillpoint's vision check and path solver. Every Gyroflow number on this page is against 1.6.3. We haven't measured 1.7.0 yet, so these comparisons may not hold against it.</p>
     </div>
     <div class="seg reveal" role="group" aria-label="Metric">
       <button type="button" data-m="calm" aria-pressed="true">Micro-jitter</button>
@@ -311,13 +312,14 @@ footer a{color:var(--ink2)}
 
     <div class="honest">
       <div class="box reveal"><h3>What's working</h3><ul>
-        <li>Less high-frequency jitter than Gyroflow on all 10 windows, and less micro-jitter on calm cruising frames on all 10 (1.5–7.5× lower).</li>
-        <li>8–30 Hz vibration is below the raw footage on every window. Gyroflow's renders add 8–30 Hz roll jitter above the raw footage on 6 of the 10.</li>
+        <li>Against Gyroflow 1.6.3: less high-frequency jitter on all 10 windows (0.61 px mean against 1.56), and less micro-jitter on calm cruising frames on all 10 (1.9–6.7× lower). Stillpoint wins 92 % of 1-second segments.</li>
+        <li>8–30 Hz vibration is below the raw footage on every window. Gyroflow 1.6.3's renders add 8–30 Hz roll jitter above the raw footage on 6 of the 10.</li>
         <li>On the Osmo Action 4, fixing the exposure-dependent picture offset (0.92 ms at short shutters) cut jello by nearly two thirds.</li>
       </ul></div>
       <div class="box reveal"><h3>What isn't solved yet</h3><ul>
-        <li>Our strict internal gate (ten criteria per window) doesn't pass on any window yet. The main failures are occasional single-frame jumps of 1–4 px and more jello than Gyroflow on 3 of 10 windows.</li>
-        <li>Low flights past big near objects (0028, alongside a train) show parallax, which no rotation can fix. There the vision check is blind and Stillpoint matches Gyroflow at best.</li>
+        <li>Our strict internal gate (ten criteria per window) passes on only 1 of 10 windows. The main failures are occasional single-frame jumps of 1–3 px that Gyroflow doesn't have (3 windows), and more jello than Gyroflow on 4 of 10 windows.</li>
+        <li>Low flights past big near objects (0028, alongside a train) show parallax, which no rotation can fix. It's Stillpoint's worst clip: the vision check is blind there.</li>
+        <li>No comparison against Gyroflow 1.7.0 yet (see above).</li>
         <li>Osmo Action 4 timing at slow shutters (5–16 ms) isn't validated yet, and there's a small 2–3.5 Hz roll leak in the smoother.</li>
       </ul></div>
     </div>
@@ -325,7 +327,7 @@ footer a{color:var(--ink2)}
     <div class="media-card reveal" style="--ar:1920/540;margin-top:56px">
       <video src="media/gf_0028.mp4" poster="media/gf_0028.jpg" muted loop playsinline preload="none" data-autoplay></video>
     </div>
-    <div class="caption reveal"><span><b>DJI O3 · clip 0028.</b> 2× centre crops. Left: Gyroflow 1.6. Right: Stillpoint.</span><span>Calm-cruise micro-jitter 0.93 → 0.12 px</span></div>
+    <div class="caption reveal"><span><b>DJI O3 · clip 0028.</b> 2× centre crops. Left: Gyroflow 1.6.3. Right: Stillpoint.</span><span>Calm-cruise micro-jitter 0.93 → 0.12 px</span></div>
   </div>
 </section>
 
@@ -336,7 +338,7 @@ footer a{color:var(--ink2)}
       <p class="eyebrow">No install</p>
       <h2>Stabilize a clip<br>in your browser.</h2>
       <p class="lede">Drop in an original DJI MP4. Stillpoint reads the motion data from the file, solves the path, warps every frame on your GPU and saves a stabilized MP4: at the source's full resolution or at 2.7K, 1440p, 1080p or 720p; in 16:9, 4:3, square or 9:16 vertical; at the source frame rate, or 60 down to 23.976 fps with optional natural motion blur, or as slow motion. HEVC, H.264 or AV1, depending on what your browser can encode.</p>
-      <p class="lede" style="font-size:clamp(15px,1.6vw,17px)">The browser version is Stillpoint's gyro-precise mode: the same per-row gyro path and GPU warp, without the Mac app's vision pass (yet). On DJI_0034 (15–40 s), at the same crop as the Mac engine, it measured 0.76 px of high-frequency jitter, against 5.58 raw, 1.31 for Gyroflow and 0.51 for the Mac app with vision.</p>
+      <p class="lede" style="font-size:clamp(15px,1.6vw,17px)">The browser version is Stillpoint's gyro-precise mode: the same per-row gyro path and GPU warp, without the Mac app's vision pass (yet). On DJI_0034 (15–40 s), at the same crop as the Mac engine, it measured 0.76 px of high-frequency jitter, against 5.58 raw and 1.31 for Gyroflow 1.6.3. The Mac app's current default scores 0.37 on the same window, so the desktop version is about twice as steady on O3 footage for now.</p>
       <a class="btn btn-primary" href="./app/">Open the web stabilizer
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></a>
       <div><span class="privacy"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
@@ -366,7 +368,7 @@ footer a{color:var(--ink2)}
     </div>
     <div class="grid3" style="margin-top:18px">
       <div class="cam reveal" style="grid-column:1/-1"><h3>Also available: the Mac app and the engine</h3>
-        <p>A native macOS app (SwiftUI + Metal, the same per-row warp) and the Python analysis engine, including the evaluation suite behind the numbers above, are in the repository. They need Apple silicon and are built from source. <a href="https://github.com/jbittlest/stillpoint#mac-app">Build instructions →</a></p></div>
+        <p>A native macOS app (SwiftUI + Metal, the same per-row warp, plus the vision check, full-frame fill and Max quality) and the Python analysis engine, including the evaluation suite behind the numbers above, are in the repository. The app analyses and exports whole folders in one batch, at any size from 720p to source, in 9:16 for Reels and TikTok, at a lower frame rate or as slow motion, with an optional .cube LUT (for example D-Log M to Rec.709) and the DJI metadata tracks kept. They need Apple silicon and are built from source. <a href="https://github.com/jbittlest/stillpoint#mac-app">Build instructions →</a></p></div>
     </div>
   </div>
 </section>
@@ -484,25 +486,26 @@ footer a{color:var(--ink2)}
   const rio = new IntersectionObserver(es => es.forEach(e => { if (e.isIntersecting) { e.target.classList.add('in'); rio.unobserve(e.target); } }), {rootMargin: '0px 0px -8% 0px'});
   document.querySelectorAll('.reveal').forEach(el => rio.observe(el));
 
-  /* results table (eval 2.0, work/gate/m1: 25-s main windows and held-out windows; px at 1080p) */
+  /* results table (eval 2.0, work/gate/v6/scoreboard.json: engine v6 O3 defaults (fill on), ProRes renders, against
+     Gyroflow 1.6.3; 25-s main windows and held-out windows; px at 1080p; Stillpoint crop = the plan's exact footprint) */
   const R = [
     // clip, window, heldout, calm[raw,gf,sp], hf[raw,gf,sp], jello[raw,gf,sp], crop[gf,sp]
-    ['0025', '15–40 s', 0, [0.908, 0.597, 0.316], [2.787, 0.969, 0.355], [0.468, 0.608, 0.575], [0.6333, 0.6298]],
-    ['0028', '8–33 s',  0, [0.933, 0.925, 0.123], [1.978, 1.144, 0.840], [1.469, 1.284, 1.198], [0.6122, 0.6086]],
-    ['0034', '15–40 s', 0, [1.418, 0.551, 0.134], [5.575, 1.308, 0.509], [0.646, 0.493, 0.463], [0.5759, 0.5814]],
-    ['0027', '5–30 s',  0, [1.660, 0.481, 0.318], [5.543, 3.053, 1.689], [1.045, 1.062, 1.199], [0.5757, 0.5838]],
-    ['0032', '22–47 s', 0, [1.396, 0.337, 0.132], [4.612, 1.214, 0.535], [0.727, 0.672, 0.507], [0.5432, 0.5474]],
-    ['0025', '1–15 s',  1, [0.962, 0.573, 0.123], [3.880, 0.990, 0.478], [1.113, 0.842, 0.760], [0.5955, 0.6297]],
-    ['0028', '38–58 s', 1, [1.911, 0.761, 0.318], [5.210, 4.607, 4.034], [0.957, 1.189, 1.446], [0.6117, 0.6071]],
-    ['0034', '1–15 s',  1, [1.304, 0.766, 0.130], [1.394, 0.824, 0.131], [0.248, 0.293, 0.318], [0.6441, 0.5802]],
-    ['0027', '100–120 s', 1, [0.993, 0.478, 0.143], [2.138, 0.839, 0.778], [1.395, 1.624, 1.567], [0.6005, 0.5835]],
-    ['0032', '120–140 s', 1, [2.778, 0.632, 0.137], [3.093, 0.644, 0.216], [0.401, 0.278, 0.247], [0.6119, 0.5462]],
+    ['0025', '15–40 s', 0, [0.908, 0.597, 0.314], [2.787, 0.969, 0.303], [0.468, 0.608, 0.744], [0.6333, 0.6293]],
+    ['0028', '8–33 s',  0, [0.933, 0.925, 0.139], [1.978, 1.144, 0.830], [1.469, 1.284, 1.227], [0.6122, 0.6331]],
+    ['0034', '15–40 s', 0, [1.418, 0.551, 0.133], [5.575, 1.308, 0.365], [0.646, 0.493, 0.380], [0.5759, 0.6251]],
+    ['0027', '5–30 s',  0, [1.660, 0.481, 0.179], [5.543, 3.053, 0.625], [1.045, 1.062, 0.798], [0.5757, 0.6037]],
+    ['0032', '22–47 s', 0, [1.396, 0.337, 0.122], [4.612, 1.214, 0.510], [0.727, 0.672, 0.508], [0.5432, 0.5889]],
+    ['0025', '1–15 s',  1, [0.962, 0.573, 0.144], [3.880, 0.990, 0.395], [1.113, 0.842, 1.018], [0.5955, 0.6293]],
+    ['0028', '38–58 s', 1, [1.911, 0.761, 0.405], [5.210, 4.607, 1.902], [0.957, 1.189, 0.885], [0.6117, 0.6333]],
+    ['0034', '1–15 s',  1, [1.304, 0.766, 0.139], [1.394, 0.824, 0.138], [0.248, 0.293, 0.294], [0.6441, 0.6236]],
+    ['0027', '100–120 s', 1, [0.993, 0.478, 0.130], [2.138, 0.839, 0.791], [1.395, 1.624, 1.686], [0.6005, 0.6031]],
+    ['0032', '120–140 s', 1, [2.778, 0.632, 0.146], [3.093, 0.644, 0.194], [0.401, 0.278, 0.247], [0.6119, 0.5875]],
   ];
   const NOTES = {
     calm: 'Micro-jitter: RMS image motion above 2 Hz, measured from the rendered video, on the frames where the raw camera is cruising (<150 px/s at 1080p). Those are the shots where jitter is most visible. The same frames are used for all three videos.',
     hf: 'All high-frequency jitter: RMS image motion above 2 Hz over the whole window, including manoeuvres. 0028 38–58 s is a low, fast pass beside a train, where parallax dominates.',
-    jello: 'Jello: rolling-shutter shear and wobble inside the frame. Stillpoint is worse than Gyroflow on 3 of 10 windows, and that is one of the open items.',
-    crop: 'Crop kept: the fraction of the source image area used in the output (higher keeps more of the picture). Main windows were matched to Gyroflow\'s crop. Held-out windows use the crop chosen for the whole clip.'
+    jello: 'Jello: rolling-shutter shear and wobble inside the frame. Stillpoint is worse than Gyroflow 1.6.3 on 4 of 10 windows (on 0034 1–15 s by 0.001 px), and that is one of the open items.',
+    crop: 'Crop kept: the fraction of the source image area used in the output (higher keeps more of the picture). Gyroflow 1.6.3\'s is measured from its render, Stillpoint\'s is the plan\'s exact footprint.'
   };
   const tbody = document.getElementById('rows'), note = document.getElementById('note');
   const fmt = (v, d = 2) => v.toFixed(d);

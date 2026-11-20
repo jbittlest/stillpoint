@@ -5,9 +5,14 @@
 // cancel a real re-analysis (the whole process group must be gone, checked with ps) -> a fake bridge that stalls and
 // ignores SIGTERM (stall watchdog, SIGKILL after 5 s) -> a fake bridge that crashes (error panel, scratch cleanup,
 // Retry) -> a structured engine error -> quit while running (shutdown kills the group) -> no orphans (ps).
+// Export options + batch: the default export's command line is unchanged; one batch (a clip that needs analysis +
+// a cached long clip) analyses and exports both with 720p 9:16 / 30 fps / LUT / DJI metadata (output checked: size,
+// rate, frame count, Rec.709 tag, djmd + dbgi tracks); a second batch cancelled mid-way (analysis and export groups
+// gone, no partial files). --batch-clip C picks the cached clip (default DJI_0034; skipped if it has no analysis).
 //
 //   Stillpoint --selftest-app [--clip CLIP] [--out DIR]
 // Run it with STILLPOINT_SUPPORT_DIR=<scratch> to keep its analyses / scratch out of the real Application Support.
+import AVFoundation
 import AppKit
 import Foundation
 
@@ -81,6 +86,117 @@ enum AppFlowTest {
         emit(dict(type='error', code='disk_full', message="Only 1.2 GB free on the disk that holds Stillpoint's scratch folder."))
         sys.exit(1)
     """#
+
+    /// Export options + batch (see the header).
+    static func batchChecks(model: AppModel, clip: Clip, out: URL, args: [String], check: (Bool, String) -> Void,
+                            spin: (Double, () -> Bool) -> Bool) {
+        let fm = FileManager.default
+        let heroURL = URL(fileURLWithPath: args.firstIndex(of: "--batch-clip").map { args[$0 + 1] } ?? Footage.o3("DJI_0034.MP4"))
+        // the hero's analysis from the real Application Support (read-only copy into the test's support dir)
+        let realSupport = (fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? URL(fileURLWithPath: "/"))
+            .appendingPathComponent("Stillpoint/analyses")
+        let src = EngineConfig.analysisDir(for: heroURL, in: realSupport), dst = EngineConfig.analysisDir(for: heroURL)
+        if src.path != dst.path, !fm.fileExists(atPath: dst.path), fm.fileExists(atPath: src.path) {
+            try? fm.createDirectory(at: dst, withIntermediateDirectories: true)
+            for f in ["stillpoint_app.json", "report.json"] { try? fm.copyItem(at: src.appendingPathComponent(f), to: dst.appendingPathComponent(f)) }
+        }
+        model.add([heroURL])
+        guard let hero = model.clips.first(where: { $0.url == heroURL.standardizedFileURL }),
+              spin(120, { hero.probe != nil || hero.probeError != nil }), hero.isAnalyzed else {
+            print("NOTE batch export checks skipped: \(heroURL.lastPathComponent) has no cached analysis")
+            return
+        }
+        try? fm.createDirectory(at: out, withIntermediateDirectories: true)
+        let lut = EngineConfig.scratch.appendingPathComponent("selftest-app/warm.cube")
+        SelfTest.writeTestLUT(lut)
+        let savedOptions = model.exportOptions, savedPreset = model.preset
+        var o = ExportOptions()
+        o.size = "720p"; o.aspect = "9:16"; o.fps = 30; o.keepDJIMeta = true
+        model.exportOptions = o
+        model.setLUT(lut)
+        check(model.previewLUT != nil && model.lutError == nil && model.player.settings.lut != nil,
+              "LUT loaded for export and shown in the viewer (\(model.lutError ?? "ok"))")
+        model.preset = .hevcFast
+        let smooth = clip.smoothness
+        clip.smoothness = 1.2
+        check(clip.settingsChanged, "batch clip 1 (\(clip.name)) needs a new analysis; clip 2 (\(hero.name)) is cached")
+        model.batchSelection = [clip.id, hero.id]
+        model.runBatch(model.batchClips)
+        guard let b = model.batch else { check(false, "batch started"); return }
+        let t0 = Date()
+        var fr: [Double] = []
+        _ = spin(1500) {
+            if fr.last.map({ abs($0 - b.fraction) > 0.005 }) ?? true { fr.append(b.fraction) }
+            return !b.isRunning
+        }
+        let outs = b.items.compactMap { $0.export?.output }
+        check(!b.isRunning && b.doneCount == 2 && b.items.first?.neededAnalysis == true && b.items.last?.neededAnalysis == false,
+              String(format: "batch of 2 (analyze + export, export only) in %.0f s: %@", Date().timeIntervalSince(t0), b.summary))
+        check(fr.count >= 5 && zip(fr, fr.dropFirst()).allSatisfy { $1 >= $0 - 0.02 } && (fr.last ?? 0) > 0.99,
+              "batch progress rose through \(fr.count) values to \(Int(((fr.last ?? 0) * 100).rounded()))%")
+        if let e = b.items.last?.export {
+            check(e.sprenderArgs.contains("--aspect") && e.sprenderArgs.contains("--lut") && e.sprenderArgs.contains("--keep-dji-meta")
+                  && e.output.lastPathComponent.contains("_720x1280_30fps_lut"),
+                  "export options reach sprender: \(e.sprenderArgs.filter { !$0.hasPrefix("/") }.joined(separator: " ")) -> \(e.output.lastPathComponent)")
+            check(e.notes.contains { $0.hasPrefix("META kept djmd") }, "sprender kept the DJI tracks: \(e.notes.first { $0.hasPrefix("META") } ?? "no META line")")
+            let sem = DispatchSemaphore(value: 0)
+            var facts = (0, 0, Float(0), 0.0, "")
+            let url = e.output
+            Task.detached {
+                let a = AVURLAsset(url: url)
+                if let t = try? await a.loadTracks(withMediaType: .video).first {
+                    let sz = (try? await t.load(.naturalSize)) ?? .zero
+                    let r = (try? await t.load(.nominalFrameRate)) ?? 0
+                    let d = (try? await t.load(.timeRange))?.duration.seconds ?? 0
+                    let fd = try? await t.load(.formatDescriptions).first
+                    let trc = fd.flatMap { CMFormatDescriptionGetExtension($0, extensionKey: kCMFormatDescriptionExtension_TransferFunction) as? String } ?? "-"
+                    facts = (Int(sz.width), Int(sz.height), r, d, trc)
+                }
+                sem.signal()
+            }
+            while sem.wait(timeout: .now()) == .timedOut { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+            let n = Int((facts.3 * 30).rounded())
+            let expect = Int(((hero.probe?.durationS ?? 0) * 30).rounded())
+            check(facts.0 == 720 && facts.1 == 1280 && abs(facts.2 - 30) < 0.01 && abs(n - expect) <= 1
+                  && facts.4 == (kCMFormatDescriptionTransferFunction_ITU_R_709_2 as String),
+                  "export file: \(facts.0)x\(facts.1) at \(facts.2) fps, \(n) frames (clip \(expect) at 30 fps), transfer \(facts.4)")
+            let kinds: [String] = {
+                guard let (moov, _, _, fh) = try? DJIMeta.readMoov(url) else { return [] }
+                try? fh.close()
+                let m = DJIMeta.Box(type: "moov", start: 0, header: 8, size: moov.count)
+                return DJIMeta.boxes(moov, m.payload).filter { $0.type == "trak" }.compactMap { t in
+                    guard let md = DJIMeta.child(moov, t, "mdia"), let mi = DJIMeta.child(moov, md, "minf"),
+                          let st = DJIMeta.child(moov, mi, "stbl"), let sd = DJIMeta.child(moov, st, "stsd") else { return nil }
+                    return String(bytes: moov[(sd.payload.lowerBound + 12)..<(sd.payload.lowerBound + 16)], encoding: .isoLatin1)
+                }
+            }()
+            check(kinds.contains("djmd") && kinds.contains("dbgi"), "export carries the DJI metadata tracks: \(kinds)")
+        }
+        for u in outs { try? fm.removeItem(at: u) }
+
+        // a batch cancelled half-way: the analysis and the (parallel) export both stop, nothing left behind
+        clip.smoothness = 1.3
+        model.runBatch([clip, hero])
+        guard let b2 = model.batch, b2 !== b else { check(false, "second batch started"); return }
+        _ = spin(300) { (clip.progress?.fraction ?? 0) > 0.05 && (b2.items.last?.export?.state == .running) || !b2.isRunning }
+        let groups = [clip.job?.pid, b2.items.last?.export?.job?.pid].compactMap { $0 }
+        let before = groups.flatMap { g in ps().filter { $0.pgid == g } }
+        model.cancelBatch()
+        let stopped = spin(20) { !b2.isRunning }
+        _ = spin(8) { groups.allSatisfy { !GroupSpawn.alive($0) } }
+        let left = survivors(before)
+        let partials = ((try? fm.contentsOfDirectory(atPath: out.path)) ?? []).filter { $0.contains(".partial") || $0.hasSuffix(".mov") }
+        check(stopped && b2.cancelledCount == 2 && groups.count == 2 && left.isEmpty && partials.isEmpty,
+              "cancelled batch: \(b2.summary); \(groups.count) process groups (analysis + export) gone (\(before.count) processes before, \(left.count) left), no partial files \(partials)")
+        check(clip.isAnalyzed && clip.phase == .cancelled, "the clip keeps its previous analysis after the cancel")
+        model.dismissBatch()
+        model.batchSelection = []
+        model.remove(hero)
+        clip.smoothness = smooth
+        model.exportOptions = savedOptions
+        model.preset = savedPreset
+        try? fm.removeItem(at: out)
+    }
 
     static func run(args: [String]) -> Int32 {
         func opt(_ n: String) -> String? {
@@ -269,6 +385,8 @@ enum AppFlowTest {
         // ---------------------------------------------------------------- export queue: progress from sprender's frame counter
         model.export([clip])
         guard let job = model.exports.first else { print("FAIL no export job"); return 1 }
+        check(job.sprenderArgs.isEmpty && job.bridgeArgs.suffix(4) == ["--codec", "hevc10-speed", "--bitrate-mbps", "180"],
+              "default export options: the bridge command line is unchanged (\(job.bridgeArgs.suffix(4).joined(separator: " "))), no extra sprender arguments")
         let t1 = Date()
         var fr: [Double] = []
         var msgs = Set<String>()
@@ -311,8 +429,11 @@ enum AppFlowTest {
                   want ? "preview switched to the fill plan (fill kernels + neighbour frames)" : "preview switched to the plain plan (no fill kernels)")
         }
 
+        batchChecks(model: model, clip: clip, out: out, args: args, check: check, spin: spin)
+
         // ---------------------------------------------------------------- cancel a real re-analysis: whole group gone
         let planBefore = clip.manifest?.plan
+        let smoothBefore = clip.manifest?.params.smoothness ?? 1.0
         clip.smoothness = 1.5
         check(clip.settingsChanged, "changing smoothness flags the analysis as stale")
         model.analyze(clip)
@@ -335,7 +456,7 @@ enum AppFlowTest {
                      before.count, pg, kinds.sorted().joined(separator: ", "), after.count, Date().timeIntervalSince(tc),
                      String(describing: clip.phase)))
         model.loadCachedAnalysis(clip)
-        check(clip.isAnalyzed && clip.manifest?.plan == planBefore && abs((clip.manifest?.params.smoothness ?? 0) - 1.0) < 1e-6,
+        check(clip.isAnalyzed && clip.manifest?.plan == planBefore && abs((clip.manifest?.params.smoothness ?? 0) - smoothBefore) < 1e-6,
               "previous analysis kept after cancel (smoothness \(clip.manifest?.params.smoothness ?? -1))")
         _ = spin(BridgeJob.killDelay + 3) { !fm.fileExists(atPath: EngineConfig.scratchDir(forBridgePID: pg).path) }
         check(!fm.fileExists(atPath: EngineConfig.scratchDir(forBridgePID: pg).path), "no scratch dir left behind after cancel")

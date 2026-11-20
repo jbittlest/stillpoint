@@ -68,6 +68,7 @@ The headless self-tests look for clips via `STILLPOINT_O3_DIR`, `STILLPOINT_OA4_
 - The card never shows a derived percentage, a floor such as "<0.05", or any number the engine did not produce.
 - Timing auto-calibration (engine v5 `timecal`): the offset it applied, or "Metadata timing confirmed" with the fitted offset ± sigma, or "kept" / "not run" with the engine's reason (`summary['timecal']`).
 - The options the analysis used, with what they did: horizon lock (strength, bank limit, share of frames fully level), fill (share of frames filled), Max quality (mesh correction size).
+- Gyro health: if `report.json` has a gyro-health block (`gyro_health`, also looked for under `summary`, or `gyro_bursts` / `imu_health`), its status, message and scalar fields are shown as a row of the card. Without one the card shows nothing about it. (For the O4 Pro burst detector; the app only feature-detects the block.)
 
 **Controls**
 - Smoothness and field of view.
@@ -81,12 +82,27 @@ The headless self-tests look for clips via `STILLPOINT_O3_DIR`, `STILLPOINT_OA4_
 
 **Export (⌘E, ⇧⌘E for all)**
 - Formats:
-  - HEVC 10-bit at 180 Mb/s (the default)
+  - HEVC 10-bit (the default)
   - HEVC Fast
   - ProRes 422 HQ
-- Pick the output folder in the app. The bridge won't start an export if the folder's volume can't hold the expected file plus 1 GB.
+- Options (`Sources/Export.swift`; the math is `../renderer/ExportShared.swift`, compiled into both the app and sprender, so the app shows the size and frame count sprender will write):
+  - Size: Source, 2.7K (long side 2704), 1440p / 1080p / 720p (short side), or a custom width.
+  - Aspect: Source, 16:9, 4:3, 1:1, 4:5, 9:16 vertical. A centred crop of the stabilised frame (even offsets, so a source-size crop is an exact copy of those pixels), drawn on the viewer as a guide. The plan is not re-solved for the aspect (the web app does that).
+  - Scaling: separable Lanczos-3 widened by the downscale factor (`post.metal` `pp_resize_h/v`), after the warp.
+  - Frame rate: Source, 60 … 23.976 by frame selection (nearest source frame per output instant, no blending), or slow motion (every frame at the lower rate, no sound).
+  - Quality: HEVC High / Medium / Small = 180 / 100 / 50 Mb/s at the source's pixel rate, scaled by the output's pixel rate (never under 8 Mb/s); ProRes 422 HQ / 422 / LT.
+  - LUT: a 3D `.cube` (LUT_3D_SIZE, DOMAIN_MIN/MAX). `post.metal` `pp_lut`: Y'CbCr (source matrix) → R'G'B' → trilinear LUT → Y'CbCr BT.709; the export is tagged BT.709. The viewer runs the same kernel ("Show in the viewer"), so a paused graded frame equals the export bit for bit.
+  - Keep DJI metadata: sprender copies the source's `djmd` / `dbgi` tracks into the finished file (`../renderer/DJIMeta.swift`: new mdat + traks after AVAssetWriter's moov; real-time exports only, skipped with a note for slow motion). The engine's own telemetry parser reads them back from the export; Mimo is untested.
+  - With the default options the bridge command is unchanged (`--codec … --bitrate-mbps 180`) and nothing extra reaches sprender. Other options reach sprender through `app_bridge render` in the environment variable `STILLPOINT_SPRENDER_ARGS` (a JSON array appended to sprender's arguments), so the bridge needs no new flags.
+  - Non-default exports are named after what they are (`DJI_0034_stillpoint_1080x1920_30fps_lut.mov`).
+- Pick the output folder in the app. The bridge won't start an export if the folder's volume can't hold the expected file plus 1 GB; the app checks too, with slow motion's longer output.
 - Progress comes from sprender's own frame counter: `PROGRESS frame=i total=n` lines, about every 0.5 s. It is not estimated from the file size.
-- Exports run through a batch queue in the sidebar. Each finished export has a reveal-in-Finder button.
+- Exports run through a queue in the sidebar. Each finished export has a reveal-in-Finder button.
+
+**Batch (⇧⌘A picks all clips, ⇧⌘R runs)**
+- ⌘-click adds or removes a clip, ⇧-click picks a range, "Select all" in the list header. With two or more picked, the inspector shows the batch panel: how many need analysis, the time estimate, the export options, and "Analyze & Export N Clips".
+- Each clip is analysed if it has no analysis for its current settings (the normal one-at-a-time queue), then exported with the current options; exports run while the next clip analyses. Unsupported clips are skipped with the reason.
+- The sidebar shows overall progress (an analysis counts ¾ of a clip that needs one), one Cancel for the whole batch (it stops the running analysis and export process groups; cancelled exports leave no partial file), and a summary at the end (exported / failed / skipped, total size, time) with Show in Finder.
 
 ## Headless checks (no window, no Dock icon, no screen capture)
 
@@ -120,16 +136,22 @@ BUILD_DIR=<dir> ./build.sh --debug       # build a scratch copy instead of build
   - quit while running
   - no orphan processes at the end (`ps`)
 - `--selftest-app` and `--snapshot` keep the export folder / preset in a throwaway defaults suite (`com.jimmybittleston.stillpoint.headless`), so a test, even one killed half-way, never changes the app's real settings.
-- `--snapshot` writes PNGs of the main views with ImageRenderer. States that need a live engine use illustrative values, and their file names say so.
+- `--selftest` also checks the export options: the viewer's LUT'd frame against `sprender --lut` (bit-identical), a 1080p downscale against a 2×2 box average of the 4K frame (> 35 dB), and a source-size 9:16 crop against the full frame's centre crop (identical).
+- `--selftest-app` also runs the default export's command line (unchanged), a batch of two clips (one analysed then exported, one cached) with 720p 9:16 / 30 fps / LUT / DJI metadata, checking the output file (size, rate, frame count, BT.709 tag, `djmd` + `dbgi` tracks), and a batch cancelled half-way (both process groups gone, no partial files). `--batch-clip C` picks the cached clip (default DJI_0034; its analysis is read from the real Application Support).
+- `--snapshot` writes PNGs of the main views with ImageRenderer. States that need a live engine use illustrative values, and their file names say so. `--quick` renders only the export-options / batch / gyro-health states (15–18) with the hero clip and DJI_0026; `--lut F.cube` grades them.
 
 ## Files
 
 | File | Contents |
 |---|---|
 | `Sources/Engine.swift` | Engine path, app storage + migration, process-group spawning / kill, the bridge process (JSON-lines), protocol models |
-| `Sources/Warp.swift` | `warp.metal` compiled at runtime (plus appended split/before kernels), the compositor, single-frame renderer |
+| `Sources/Warp.swift` | `warp.metal` compiled at runtime (plus appended split/before kernels), the LUT pass (`post.metal`), the compositor, single-frame renderer |
 | `Sources/Player.swift` | AVPlayer controller (chasing exact seeks, redraw on parameter change) |
-| `Sources/Models.swift` | Clips, analysis queue, stall watchdog, pre-flight, speed history, export queue |
+| `Sources/Models.swift` | Clips, analysis queue, stall watchdog, pre-flight, speed history, export queue, batch, gyro health |
+| `Sources/Export.swift` | Export options (size, aspect, frame rate, quality, LUT, metadata) and the Export section |
+| `../renderer/ExportShared.swift` | Output geometry, frame schedule, .cube parser (compiled into the app and sprender) |
+| `../renderer/post.metal` | Resize and LUT kernels after the warp (export and preview) |
+| `../renderer/DJIMeta.swift` | Copies the DJI djmd / dbgi tracks into an export |
 | `Sources/Views.swift`, `Sources/Inspector.swift`, `Sources/Theme.swift` | UI, drawn in pure SwiftUI so snapshots match the app |
 | `Sources/SelfTest.swift`, `Sources/AppFlowTest.swift`, `Sources/Snapshot.swift` | The headless modes |
 | `../../engine/stillpoint/app_bridge.py` | The bridge (`probe`, `analyze`, `render`, `summary`, `adopt`); tests in `tests/test_app_bridge.py` |

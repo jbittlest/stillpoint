@@ -18,8 +18,14 @@ struct MainView: View {
                 ViewerPane(clip: clip, player: model.player)
                     .frame(minWidth: 560, maxWidth: .infinity, maxHeight: .infinity)
                 Rectangle().fill(Theme.hairline).frame(width: 1)
-                Inspector(clip: clip)
-                    .frame(width: 324)
+                Group {
+                    if model.batchSelection.count >= 2 {
+                        BatchInspector()
+                    } else {
+                        Inspector(clip: clip)
+                    }
+                }
+                .frame(width: 324)
             } else {
                 EmptyState()
             }
@@ -77,15 +83,29 @@ struct Sidebar: View {
             }
             .padding(.top, 40).padding(.horizontal, 16).padding(.bottom, 18)
 
-            SectionLabel(text: "Clips", trailing: model.clips.isEmpty ? nil : "\(model.clips.count)")
-                .padding(.horizontal, 16).padding(.bottom, 8)
+            HStack {
+                SectionLabel(text: "Clips", trailing: model.clips.isEmpty ? nil : "\(model.clips.count)")
+                Spacer()
+                if model.clips.count > 1 {
+                    Button(model.batchSelection.count >= 2 ? "\(model.batchSelection.count) selected · Clear" : "Select all") {
+                        if model.batchSelection.count >= 2 { model.batchSelection = [] } else { model.selectAllForBatch() }
+                    }
+                    .buttonStyle(.plain).font(.system(size: 10.5, weight: .medium)).foregroundStyle(Theme.accent)
+                    .help("Pick clips for a batch: ⌘-click to add one, ⇧-click for a range")
+                }
+            }
+            .padding(.horizontal, 16).padding(.bottom, 8)
 
             AdaptiveScroll {
                 VStack(spacing: 3) {
                     ForEach(model.clips) { c in
-                        ClipRow(clip: c, selected: c.id == model.selectedID)
+                        ClipRow(clip: c, selected: c.id == model.selectedID || model.batchSelection.contains(c.id),
+                                batchPicked: model.batchSelection.count >= 2 && model.batchSelection.contains(c.id))
                             .contentShape(Rectangle())
-                            .onTapGesture { model.selectedID = c.id }
+                            .onTapGesture {
+                                let f = NSEvent.modifierFlags
+                                model.click(c, command: f.contains(.command), shift: f.contains(.shift))
+                            }
                             .contextMenu {
                                 Button("Analyze") { model.analyze(c) }.disabled(!c.canAnalyze)
                                 Button("Export") { model.export([c]) }.disabled(!c.isAnalyzed)
@@ -103,6 +123,7 @@ struct Sidebar: View {
                 .padding(.horizontal, 8)
             }
             Spacer(minLength: 0)
+            BatchPanel()
             AnalysisQueuePanel()
             ExportQueuePanel()
         }
@@ -113,12 +134,16 @@ struct Sidebar: View {
 struct ClipRow: View {
     @ObservedObject var clip: Clip
     let selected: Bool
+    var batchPicked = false
 
     var body: some View {
         HStack(spacing: 11) {
             thumb
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 4) {
+                    if batchPicked {
+                        Image(systemName: "checkmark.circle.fill").font(.system(size: 11)).foregroundStyle(Theme.accent)
+                    }
                     Text(clip.displayName).font(.system(size: 12.5, weight: .semibold)).lineLimit(1).truncationMode(.middle)
                         .foregroundStyle(Theme.text)
                     Spacer(minLength: 2)
@@ -304,6 +329,10 @@ struct ExportRow: View {
                 Text("\(job.preset.short) · \(job.bytes.map(Fmt.bytes) ?? "done")"
                      + (job.seconds.map { String(format: " · %.0f s", $0) } ?? ""))
                     .font(.system(size: 10.5)).foregroundStyle(Theme.good)
+                if let m = job.notes.first(where: { $0.hasPrefix("META skipped") }) {
+                    Text("DJI metadata not kept: " + m.dropFirst("META skipped: ".count))
+                        .font(.system(size: 10)).foregroundStyle(Theme.warn).lineLimit(2)
+                }
             case .failed(let m):
                 Text(m).font(.system(size: 10.5)).foregroundStyle(Theme.bad).lineLimit(2)
             case .cancelled:
@@ -468,9 +497,27 @@ struct VideoStage: View {
         }
     }
 
+    /// The export's aspect crop (a centred crop of the stabilised frame), drawn over the picture.
+    @ViewBuilder private func cropGuide(_ rect: CGRect) -> some View {
+        let o = model.exportOptions
+        if o.aspect != "source", player.hasPlan, player.settings.mode != .before,
+           let g = ExportGeometry.output(planW: Int(player.renderSize.width), planH: Int(player.renderSize.height), size: "source", aspect: o.aspect) {
+            let sx = rect.width / player.renderSize.width, sy = rect.height / player.renderSize.height
+            let r = CGRect(x: rect.minX + g.cropX * sx, y: rect.minY + g.cropY * sy, width: CGFloat(g.cropW) * sx, height: CGFloat(g.cropH) * sy)
+            Path { p in p.addRect(rect); p.addRect(r) }
+                .fill(Color.black.opacity(0.55), style: FillStyle(eoFill: true))
+            Rectangle().strokeBorder(Color.white.opacity(0.7), lineWidth: 1)
+                .frame(width: r.width, height: r.height).offset(x: r.minX, y: r.minY)
+            Text("EXPORT \(o.aspect)").font(.system(size: 9.5, weight: .semibold)).tracking(1.0)
+                .foregroundStyle(.white.opacity(0.8))
+                .offset(x: r.minX + 8, y: r.maxY - 20)
+        }
+    }
+
     @ViewBuilder private func overlays(_ rect: CGRect) -> some View {
         let mode = player.hasPlan ? player.settings.mode : .before
         ZStack(alignment: .topLeading) {
+            cropGuide(rect)
             if mode == .split {
                 let x = rect.minX + rect.width * CGFloat(player.settings.split)
                 Rectangle().fill(Color.white.opacity(0.92)).frame(width: 1.5, height: rect.height)
@@ -496,6 +543,7 @@ struct VideoStage: View {
                 HStack(spacing: 6) {
                     pill("STABILIZED", dot: Theme.accent)
                     fillPill
+                    if let l = player.settings.lut { pill("LUT · " + l.url.deletingPathExtension().lastPathComponent.prefix(24), dot: nil) }
                 }
                 .offset(x: rect.minX + 14, y: rect.minY + 14)
             } else {
@@ -702,5 +750,59 @@ struct Scrubber: View {
             RoundedRectangle(cornerRadius: 1).fill(c).frame(width: 7, height: 7)
             Text(t).font(.system(size: 9.5, weight: .medium)).foregroundStyle(Theme.text3)
         }
+    }
+}
+
+// MARK: - Batch (sidebar footer): overall progress, cancel, finish summary
+
+struct BatchPanel: View {
+    @EnvironmentObject var model: AppModel
+    var body: some View {
+        if let b = model.batch { BatchPanelBody(batch: b) }
+    }
+}
+
+struct BatchPanelBody: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var batch: BatchRun
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                SectionLabel(text: "Batch", trailing: "\(batch.items.count) clips")
+                Spacer()
+                if batch.isRunning {
+                    Button { model.cancelBatch() } label: { Image(systemName: "xmark") }
+                        .buttonStyle(IconButtonStyle(size: 18)).font(.system(size: 9)).help("Cancel the whole batch")
+                } else {
+                    Button("Done") { model.dismissBatch() }
+                        .buttonStyle(.plain).font(.spSmall).foregroundStyle(Theme.text3)
+                }
+            }
+            if batch.isRunning {
+                SPProgressBar(fraction: batch.fraction, height: 3)
+                Text("\(Int((batch.fraction * 100).rounded()))% · \(batch.doneCount) of \(batch.items.count) exported"
+                     + (batch.current.map { " · " + $0.clip.displayName + " " + batch.status($0).lowercased() } ?? ""))
+                    .font(.system(size: 10.5).monospacedDigit()).foregroundStyle(Theme.text3).lineLimit(2)
+            } else {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: batch.failed.isEmpty && batch.cancelledCount == 0 ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                        .font(.system(size: 11)).foregroundStyle(batch.failed.isEmpty && batch.cancelledCount == 0 ? Theme.good : Theme.warn)
+                    Text(batch.summary).font(.system(size: 10.5).monospacedDigit()).foregroundStyle(Theme.text2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                ForEach(batch.failed) { it in
+                    Text("\(it.clip.displayName): \(batch.status(it))").font(.system(size: 10)).foregroundStyle(Theme.bad).lineLimit(2)
+                }
+                if batch.doneCount > 0 {
+                    Button("Show exports in Finder") {
+                        model.reveal(batch.items.compactMap { $0.state == .done ? $0.export?.output : nil }.first ?? model.outputFolder)
+                    }
+                    .buttonStyle(.plain).font(.system(size: 10.5, weight: .medium)).foregroundStyle(Theme.accent)
+                }
+            }
+        }
+        .padding(14)
+        .background(Theme.raised.opacity(0.6))
+        .overlay(alignment: .top) { Rectangle().fill(Theme.hairline).frame(height: 1) }
     }
 }

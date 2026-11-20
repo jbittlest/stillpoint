@@ -85,6 +85,14 @@ struct StillpointApp: App {
                 Button("Export All Analyzed") { model.export(model.analyzedClips) }
                     .keyboardShortcut("e", modifiers: [.command, .shift])
                 Divider()
+                Button("Pick All Clips for Batch") { model.selectAllForBatch() }
+                    .keyboardShortcut("a", modifiers: [.command, .shift])
+                Button("Analyze & Export Picked Clips") {
+                    model.runBatch(model.batchSelection.count >= 2 ? model.batchClips : model.selected.map { [$0] } ?? [])
+                }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+                Button("Cancel Batch") { model.cancelBatch() }
+                Divider()
                 Button("Show in Finder") { if let c = model.selected { model.reveal(c.url) } }
                 Button("Remove from List") { if let c = model.selected { model.remove(c) } }
                     .keyboardShortcut(.delete)

@@ -21,7 +21,9 @@ The conventions (quaternion frames, pixel centres, row timing) are in [`ENGINE_S
 
 The numbers come from the v6 decision gate ([`work/gate/v6/scoreboard.md`](work/gate/v6/scoreboard.md), [`decision.md`](work/gate/v6/decision.md)). Every window is rendered to ProRes 422 HQ, so re-rendering the same plan gives bit-identical frames and scores. Judge noise was measured with sub-pixel shift controls. A change counts only when its 95 % confidence interval over windows excludes 0 and it is larger than that noise.
 
-The test set is five DJI O3 clips, each with a 25-s main window and a held-out window, compared against Gyroflow 1.6 renders of the same clips. There are also five windows of an Osmo Action 4 clip and four of an O4 Pro clip, which have no Gyroflow render and are compared against the original. Everything is measured with the same no-reference metric (`eval/`). Values are residual image motion in px at 1080p, and lower is better. "Calm cruise" is the >2 Hz jitter on the frames where the raw camera moves < 150 px/s.
+The test set is five DJI O3 clips, each with a 25-s main window and a held-out window, compared against Gyroflow 1.6.3 renders of the same clips (Default smoothing, Dynamic zoom). There are also five windows of an Osmo Action 4 clip and four of an O4 Pro clip, which have no Gyroflow render and are compared against the original. Everything is measured with the same no-reference metric (`eval/`). Values are residual image motion in px at 1080p, and lower is better. "Calm cruise" is the >2 Hz jitter on the frames where the raw camera moves < 150 px/s.
+
+**Gyroflow 1.7.0.** Gyroflow 1.7.0 (released 2026-11-07) added Optical correction (a vision-in-the-loop correction of the gyro, per band of rows) and Optimal path (a whole-clip smoother under a hard crop limit), the same classes of idea as Stillpoint's vision check and path solver. Every Gyroflow comparison in this README is against **1.6.3**. We have not measured 1.7.0 yet, so none of these numbers should be read as a claim against it.
 
 **Defaults per camera.** Each clip starts from its camera's defaults, which are set in one table, `CAMERA_OPTION_DEFAULTS` in `engine/stillpoint/app_bridge.py`. The Mac app and `stillpoint.cli analyze` both read them.
 
@@ -33,7 +35,7 @@ The test set is five DJI O3 clips, each with a 25-s main window and a held-out w
 
 The table below uses the DJI O3 default (fill on):
 
-| clip · window | HF jitter: raw / Gyroflow / **Stillpoint** | calm-cruise: raw / Gyroflow / **Stillpoint** | crop kept: Gyroflow / **Stillpoint** | 1-s win-rate vs Gyroflow |
+| clip · window | HF jitter: raw / Gyroflow 1.6.3 / **Stillpoint** | calm-cruise: raw / Gyroflow 1.6.3 / **Stillpoint** | crop kept: Gyroflow 1.6.3 / **Stillpoint** | 1-s win-rate vs Gyroflow 1.6.3 |
 |---|---|---|---|---|
 | DJI_0025 · 15–40 s | 2.79 / 0.97 / **0.30** | 0.91 / 0.60 / **0.31** | 63.3% / **62.9%** | 100% |
 | DJI_0028 · 8–33 s | 1.98 / 1.14 / **0.83** | 0.93 / 0.93 / **0.14** | 61.2% / **63.3%** | 91% |
@@ -47,15 +49,15 @@ The table below uses the DJI O3 default (fill on):
 | DJI_0032 · 120–140 s (held-out) | 3.09 / 0.64 / **0.19** | 2.78 / 0.63 / **0.15** | 61.2% / **58.7%** | 100% |
 
 **DJI O3:**
-* Stillpoint has lower high-frequency (HF) jitter than Gyroflow on **10 of 10** windows: 0.61 px mean against 1.56, a geo-mean ratio of 0.37.
-* Calm-cruise micro-jitter is 1.9–6.7× lower than Gyroflow's (0.19 px mean against 0.61).
+* Stillpoint has lower high-frequency (HF) jitter than Gyroflow 1.6.3 on **10 of 10** windows: 0.61 px mean against 1.56, a geo-mean ratio of 0.37.
+* Calm-cruise micro-jitter is 1.9–6.7× lower than Gyroflow 1.6.3's (0.19 px mean against 0.61).
 * 8–30 Hz vibration is below the raw footage on every window.
-* Pooled over all windows, Stillpoint wins 92 % of 1-s segments against Gyroflow.
+* Pooled over all windows, Stillpoint wins 92 % of 1-s segments against Gyroflow 1.6.3.
 
 **What fill adds on the O3.** Fill was compared with the old default (the engine v5 default, fill off) on the same ProRes renders:
 * HF jitter −14.5 % [−24, −4], 2–8 Hz −15.7 %, roll −7.9 %. Single-frame jumps >1 px fell from 13 to 8, and win-rate rose +2.3 points.
 * Nothing got worse, and analysis time rose by 0–3 %.
-* Filled pixels average at most 0.16 % of the frame.
+* Filled pixels average at most 0.16 % of the frame. They are synthesised from neighbouring frames, not measured, so an O3 export with the default settings does contain a little picture at the edges that the camera didn't record in that frame. Turn fill off to avoid it.
 
 **Osmo Action 4 and O4 Pro** (no Gyroflow render, so compared against the original):
 * Osmo Action 4 clip 0012: HF 0.83 px against the raw 3.11, and 3 of 5 windows pass every gate check.
@@ -90,7 +92,7 @@ Always use the original MP4 from the card. Re-exports drop the motion track.
 
 **[jbittlest.github.io/stillpoint/app/](https://jbittlest.github.io/stillpoint/app/)**: open it, drop in an original DJI MP4, check the preview, and click Stabilize. The stabilized MP4 is saved to your computer.
 
-* **Gyro-precise mode.** The browser app (`web/`, TypeScript + Vite) is a port of the engine's gyro path: DJI telemetry parsing and timing, per-row rolling shutter, exposure-averaged rows, the crop-constrained smoother, and the same KB4 fisheye warp in WebGPU. The Mac app's vision pass isn't in the browser yet. On DJI_0034 (15–40 s), with the crop matched to the Python engine, the browser output measured 0.76 px HF jitter (raw 5.58, Gyroflow 1.31, Python gyro-only 0.70, Mac app with vision 0.51). Its warp matches the Metal renderer on the same plan to within 0.08 px.
+* **Gyro-precise mode.** The browser app (`web/`, TypeScript + Vite) is a port of the engine's gyro path: DJI telemetry parsing and timing, per-row rolling shutter, exposure-averaged rows, the crop-constrained smoother, and the same KB4 fisheye warp in WebGPU. The Mac app's vision pass isn't in the browser yet. On DJI_0034 (15–40 s), with the crop matched to the Python engine, the browser output measured 0.76 px HF jitter (raw 5.58, Gyroflow 1.6.3 1.31). That was measured against the engine of the time (gyro-only 0.70, Mac app with vision 0.51); the Mac app's current default (v6, fill on) scores 0.365 on the same window, so for O3 footage the browser is about 2× behind the desktop until it gets the newer smoother terms and a vision pass. Its warp matches the Metal renderer on the same plan to within 0.08 px.
 * **Runs locally.** Decoding, warping and encoding all happen in your browser with WebCodecs and WebGPU. Nothing is uploaded. The site is static files on GitHub Pages.
 * **Browsers.** Current Chrome or Edge on a desktop or laptop, tested in Chrome on an Apple-silicon Mac. Safari 26 on a Mac has WebGPU and WebCodecs but is untested. Firefox isn't supported. O3 clips are H.264. Osmo Action 4 and O4 Pro clips are HEVC and need hardware HEVC decoding (Apple-silicon Macs, most recent Windows GPUs). The app checks the browser when it opens and says what's missing.
 * **Speed.** On an Apple-silicon Mac, 4K exports run at about 40–58 fps, limited by the hardware encoder.
@@ -121,6 +123,12 @@ app/renderer/build.sh
 app/Stillpoint/build.sh            # -> app/Stillpoint/build/Stillpoint.app (--debug for a fast build)
 open app/Stillpoint/build/Stillpoint.app
 ```
+
+What the app adds on top of the engine:
+* **Batch.** ⌘-click or ⇧-click clips (or "Select all"), then one click analyses every clip that needs it, one at a time, and exports each as soon as its analysis is done. There's an overall progress bar, one Cancel for everything, and a summary at the end.
+* **Export options** (the same set as the web app): Source, 2.7K, 1440p, 1080p, 720p or a custom width; Source, 16:9, 4:3, 1:1, 4:5 or 9:16 vertical (a centred crop of the stabilised frame, shown in the viewer); the source rate or 60 down to 23.976 fps by frame selection, or slow motion; HEVC 10-bit / HEVC Fast at three bitrates, or ProRes 422 HQ / 422 / LT. With the defaults the export is identical to before these options existed.
+* **LUT.** A 3D `.cube` LUT (for example DJI's D-Log M to Rec.709) applied in the Metal render, shown in the viewer by the same kernel, and the export is tagged Rec.709.
+* **DJI metadata.** Optionally keeps the clip's `djmd` / `dbgi` telemetry tracks in the export (real-time exports), so tools that read them still can. Stillpoint's own parser reads them back; DJI Mimo overlays on these files are untested.
 
 The app finds the engine in the repo it was built from, and you can change that in Settings (⌘,). Analyses and scratch go to `~/Library/Application Support/Stillpoint`. More detail is in [`app/Stillpoint/README.md`](app/Stillpoint/README.md).
 

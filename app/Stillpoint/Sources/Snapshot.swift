@@ -1,4 +1,5 @@
-// Offscreen UI review: `Stillpoint --snapshot DIR [--scale 1] [--hero CLIP] [--long CLIP] [--time 20]`
+// Offscreen UI review: `Stillpoint --snapshot DIR [--scale 1] [--hero CLIP] [--long CLIP] [--time 20] [--lut F.cube] [--quick]`
+// --quick: only the hero clip and DJI_0026, and only the export-options / batch / gyro-health states (15-18).
 // Builds the real views with real clips (probe via the bridge, thumbnails, cached analyses, a frame warped by the
 // preview kernel) and writes PNGs with ImageRenderer. No window is shown and nothing is captured from the screen.
 // UI states that need a running engine (progress, stall, errors, an independent quality block) are set directly on
@@ -25,14 +26,15 @@ enum Snapshot {
         let longCands = [opt("--long"), Footage.sdDir + "/DJI_20260927091931_0012_D.MP4",
                          Footage.oa4("DJI_20260926152149_0002_D.MP4")].compactMap { $0 }
         let long = longCands.map { URL(fileURLWithPath: $0) }.first { fm.fileExists(atPath: $0.path) }
-        let others = [
+        let quick = args.contains("--quick")
+        let others = (quick ? [Footage.o3("DJI_0026.MP4")] : [
             Footage.o3("DJI_0026.MP4"),
             Footage.o3("DJI_0025.MP4"),
             Footage.oa4("DJI_20260926153751_0005_D.MP4"),
             Footage.oa4("DJI_20260925151130_0003_D.MP4"),
             Footage.oa4("DJI_20260925151512_0004_D.MP4"),
             Footage.oa4("DJI_20260926155953_0007_D.MP4"),
-        ].compactMap { p -> URL? in       // Desktop copy, else the same file on the SD card (read-only)
+        ]).compactMap { p -> URL? in       // Desktop copy, else the same file on the SD card (read-only)
             let sd = Footage.sdDir + "/" + (p as NSString).lastPathComponent
             return [p, sd].first { fm.fileExists(atPath: $0) }.map { URL(fileURLWithPath: $0) }
         }
@@ -40,7 +42,7 @@ enum Snapshot {
         let model = AppModel(headless: true)
         let end = Date().addingTimeInterval(60)
         while !model.migrationDone && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
-        model.add([hero] + (long.map { [$0] } ?? []) + others)
+        model.add([hero] + (quick ? [] : (long.map { [$0] } ?? [])) + others)
         for c in model.clips {
             fill(c)
             print("snapshot clip \(c.name): \(c.probe?.gyro.label ?? c.probeError ?? "?") analyzed=\(c.isAnalyzed) removable=\(c.onRemovableMedia)")
@@ -66,6 +68,8 @@ enum Snapshot {
                 ?? CGSize(width: p?.width ?? 3840, height: p?.height ?? 2160)
             model.player.configureForSnapshot(url: c.url, duration: p?.durationS ?? 60, time: t, fps: p?.fps ?? 59.94,
                                               plan: c.plan, renderSize: rs)
+            var s = s
+            if s.mode != .before || s.lut == nil { s.lut = model.activePreviewLUT }
             model.player.settings = s
             model.snapshotFrame = frame(c, t, s)
         }
@@ -88,6 +92,7 @@ enum Snapshot {
         var split = WarpSettings(); split.mode = .split; split.split = 0.5
         var before = WarpSettings(); before.mode = .before
 
+        if quick { return newStates(model: model, hero: heroClip, heroTime: heroTime, args: args, setPlayer: setPlayer, render: render) }
         // 1. stabilised view of an analysed clip (jitter card: self-measured unless the report has 'quality')
         setPlayer(heroClip, heroTime, after)
         render("01_stabilized.png")
@@ -217,6 +222,7 @@ enum Snapshot {
             resetOptions(o4)
         }
         model.selectedID = heroClip.id
+        _ = newStates(model: model, hero: heroClip, heroTime: heroTime, args: args, setPlayer: setPlayer, render: render)
         // 10. empty state
         let empty = AppModel(headless: true)
         let v = MainView().environmentObject(empty).environment(\.snapshotMode, true).environment(\.colorScheme, .dark)
@@ -224,6 +230,74 @@ enum Snapshot {
         let r = ImageRenderer(content: v)
         r.scale = scale
         if let cg = r.cgImage { writePNG(cg, dir.appendingPathComponent("10_empty.png")); print("wrote 10_empty.png") }
+        return 0
+    }
+
+    /// 15-18: export options (size / 9:16 / frame rate / LUT / metadata), batch (running, finished), gyro health.
+    static func newStates(model: AppModel, hero: Clip, heroTime: Double, args: [String],
+                          setPlayer: (Clip, Double, WarpSettings) -> Void, render: (String, CGFloat) -> Void) -> Int32 {
+        func opt(_ n: String) -> String? {
+            if let i = args.firstIndex(of: n), i + 1 < args.count { return args[i + 1] }
+            return nil
+        }
+        var after = WarpSettings(); after.mode = .after
+        let saved = model.exportOptions
+        model.selectedID = hero.id
+        // 15. export options: 1080p 9:16 at 30 fps, a LUT (preview graded), DJI metadata kept
+        var o = ExportOptions()
+        o.size = "1080p"; o.aspect = "9:16"; o.fps = 30; o.keepDJIMeta = true
+        if let l = opt("--lut") { o.lutPath = l; o.lutOn = true }
+        model.exportOptions = o
+        setPlayer(hero, heroTime, after)
+        render("15_export_options_9x16_lut.png", 1300)
+        o.slowMotion = true
+        model.exportOptions = o
+        render("15b_export_slow_motion.png", 1300)
+        model.exportOptions = saved
+        setPlayer(hero, heroTime, after)
+        // 16. batch: clips picked, a batch running (illustrative states)
+        let picked = Array(model.clips.prefix(4))
+        model.batchSelection = Set(picked.map(\.id))
+        render("16a_batch_picked.png", 1000)
+        let b = BatchRun(clips: picked)
+        for (i, it) in b.items.enumerated() {
+            it.neededAnalysis = i > 0
+            it.state = i == 0 ? .done : (i == 1 ? .analyzing : .waiting)
+            if i == 0 {
+                let e = ExportJob(clip: it.clip, preset: .hevc10, output: URL(fileURLWithPath: "/tmp/x.mov"), planPath: "")
+                e.state = .done; e.bytes = 1_130_000_000; it.export = e
+            }
+        }
+        if picked.count > 1 {
+            picked[1].phase = .running
+            picked[1].progress = BridgeProgress(stage: "path", label: "Solving path", fraction: 0.46, message: "", elapsed: 40, eta: 52)
+        }
+        model.batch = b
+        render("16b_batch_running_illustrative.png", 1000)
+        // 17. batch finished summary (illustrative)
+        if picked.count > 1 { picked[1].phase = .idle; picked[1].progress = nil }
+        for (i, it) in b.items.enumerated() where i > 0 {
+            it.state = i == 2 ? .failed("Export failed: Not enough free space: this export needs about 2.4 GB (+1 GB margin), 1.9 GB free.") : .done
+            if it.state == .done {
+                let e = ExportJob(clip: it.clip, preset: .hevc10, output: URL(fileURLWithPath: "/tmp/x.mov"), planPath: "")
+                e.state = .done; e.bytes = 640_000_000; it.export = e
+            }
+        }
+        b.finished = b.started.addingTimeInterval(463)
+        render("17_batch_finished_illustrative.png", 1000)
+        model.batch = nil
+        model.batchSelection = []
+        // 18. gyro health row in the report card (illustrative report.json block)
+        // (the shape of engine/stillpoint/gyrohealth.py health_summary; illustrative numbers)
+        let g = GyroHealth.parse(["status": "false_bursts_repaired", "checked": true, "camera": "DJI O4 Pro",
+                                  "message": "This unit's gyro recorded 3 false rotation bursts (7.4 deg in total, largest 3.9 deg). This is a known O4 Pro / O4 gyro fault under motor vibration (TDK ICM-40609-D). They were removed before stabilizing.",
+                                  "n_bursts": 3, "bursts_per_min": 1.8, "false_rotation_deg_total": 7.4, "max_burst_deg": 3.9,
+                                  "repaired": true, "max_attitude_change_deg": 4.1, "worst": [["t": 12.1, "deg": 3.9]],
+                                  "vision": ["jump_guard_candidates": 2, "jump_guard_fixed": 1],
+                                  "bursts": [["t": 12.1, "deg": 3.9]]] as [String: Any])
+        hero.gyroHealth = g
+        render("18_gyro_health_illustrative.png", 1240)
+        hero.gyroHealth = GyroHealth.load(hero.analysisDir)
         return 0
     }
 

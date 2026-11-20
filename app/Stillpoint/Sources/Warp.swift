@@ -75,6 +75,29 @@ enum FillMode: Equatable {
     case cachedOnly     // use what is cached, never decode (playback); uncovered border -> the kernel's soft edge
 }
 
+/// A loaded .cube LUT for the preview (post.metal's pp_lut, the exact kernel sprender runs). Compared by identity.
+final class PreviewLUT: Equatable, @unchecked Sendable {
+    let url: URL
+    let lut: CubeLUT
+    let texture: MTLTexture
+    init(url: URL, device: MTLDevice) throws {
+        self.url = url
+        lut = try CubeLUT.load(url)
+        let td = MTLTextureDescriptor()
+        td.textureType = .type3D; td.pixelFormat = .rgba32Float
+        td.width = lut.size; td.height = lut.size; td.depth = lut.size
+        td.usage = .shaderRead; td.storageMode = .shared
+        guard let t = device.makeTexture(descriptor: td) else { throw WarpError(errorDescription: "LUT texture") }
+        let n = lut.size
+        lut.rgba.withUnsafeBytes { raw in
+            t.replace(region: MTLRegionMake3D(0, 0, 0, n, n, n), mipmapLevel: 0, slice: 0, withBytes: raw.baseAddress!,
+                      bytesPerRow: 16 * n, bytesPerImage: 16 * n * n)
+        }
+        texture = t
+    }
+    static func == (a: PreviewLUT, b: PreviewLUT) -> Bool { a === b }
+}
+
 struct WarpSettings: Equatable {
     var mode: CompareMode = .after
     var split: Float = 0.5          // fraction of the output width shown as "before" in split mode
@@ -82,6 +105,7 @@ struct WarpSettings: Equatable {
     var kernel: Float = 0           // 0 lanczos3 (= export), 1 catmull-rom, 2 bilinear
     var fill: FillMode = .exact     // full-frame fill plans: neighbour frames (see FillMode)
     var ignoreV5 = false            // self-test only: render fill / mesh plans with the plain kernels
+    var lut: PreviewLUT?            // colour grade applied after the warp (as the export does)
 }
 
 struct WarpError: LocalizedError { let errorDescription: String? }
@@ -96,6 +120,9 @@ final class WarpEngine: @unchecked Sendable {
     let psoMeshY: MTLComputePipelineState?, psoMeshC: MTLComputePipelineState?
     let texCache: CVMetalTextureCache
     let shaderPath: String
+    /// app/renderer/post.metal's pp_lut (nil when that file is missing: the preview then shows no grade).
+    let psoLUT: MTLComputePipelineState?
+    private var scratchPools: [String: CVPixelBufferPool] = [:]
     private let lock = NSLock()
     private var identity: [Int: MTLBuffer] = [:]
 
@@ -131,6 +158,12 @@ final class WarpEngine: @unchecked Sendable {
         psoFillC = try? pso("sp_warp_chroma_fill")
         psoMeshY = try? pso("sp_warp_luma_mesh")
         psoMeshC = try? pso("sp_warp_chroma_mesh")
+        if let post = try? String(contentsOf: EngineConfig.postShader, encoding: .utf8),
+           let plib = try? dev.makeLibrary(source: post, options: opts), let f = plib.makeFunction(name: "pp_lut") {
+            psoLUT = try? dev.makeComputePipelineState(function: f)
+        } else {
+            psoLUT = nil
+        }
         var tc: CVMetalTextureCache?
         CVMetalTextureCacheCreate(nil, nil, dev, nil, &tc)
         guard let tc else { throw WarpError(errorDescription: "CVMetalTextureCache failed") }
@@ -139,7 +172,29 @@ final class WarpEngine: @unchecked Sendable {
 
     var kernelNames: String {
         (["sp_warp_luma/chroma"] + (psoFillY != nil ? ["_fill"] : []) + (psoMeshY != nil ? ["_mesh"] : [])
-            + ["spapp_before overlay"]).joined(separator: ", ")
+            + ["spapp_before overlay"] + (psoLUT != nil ? ["pp_lut"] : [])).joined(separator: ", ")
+    }
+
+    /// A scratch x420 frame of this size (the warp's output before the LUT pass).
+    func scratchBuffer(_ w: Int, _ h: Int, fullRange: Bool) throws -> CVPixelBuffer {
+        let fmt = fullRange ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        let key = "\(w)x\(h)/\(fmt)"
+        lock.lock()
+        if scratchPools[key] == nil {
+            let a: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: fmt, kCVPixelBufferWidthKey as String: w,
+                                    kCVPixelBufferHeightKey as String: h, kCVPixelBufferMetalCompatibilityKey as String: true,
+                                    kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()]
+            var p: CVPixelBufferPool?
+            CVPixelBufferPoolCreate(nil, nil, a as CFDictionary, &p)
+            scratchPools[key] = p
+        }
+        let pool = scratchPools[key]
+        lock.unlock()
+        var pb: CVPixelBuffer?
+        guard let pool, CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pb) == kCVReturnSuccess, let pb else {
+            throw WarpError(errorDescription: "scratch pixel buffer")
+        }
+        return pb
     }
 
     private func identityBuffer(_ nRows: Int) -> MTLBuffer {
@@ -193,6 +248,7 @@ final class WarpEngine: @unchecked Sendable {
         var kernel = "none"            // plain | fill | mesh | before
         var fillSources = 0            // neighbour frames bound (fill plans)
         var fillWanted = 0             // fill sources the record asks for
+        var lut = false                // the LUT pass ran
     }
 
     /// Encode the warp of `src` into `dst` (x420). `neighbours`: decoded source frames of this record's fill sources
@@ -200,6 +256,37 @@ final class WarpEngine: @unchecked Sendable {
     /// The returned objects must stay alive until `cb` completes.
     func encode(_ cb: MTLCommandBuffer, src: CVPixelBuffer, dst: CVPixelBuffer, plan: PlanFile?, time: Double,
                 settings: WarpSettings, neighbours: [Int: CVPixelBuffer] = [:]) throws -> Encoded {
+        guard let lut = settings.lut, let pso = psoLUT else {
+            return try encodeWarp(cb, src: src, dst: dst, plan: plan, time: time, settings: settings, neighbours: neighbours)
+        }
+        // warp into a scratch frame, then the LUT pass into dst (= sprender: warp -> pp_lut)
+        let full = Self.isFullRange(CVPixelBufferGetPixelFormatType(dst))
+        let mid = try scratchBuffer(CVPixelBufferGetWidth(dst), CVPixelBufferGetHeight(dst), fullRange: full)
+        var out = try encodeWarp(cb, src: src, dst: mid, plan: plan, time: time, settings: settings, neighbours: neighbours)
+        let sY = try texture(mid, 0, .r16Unorm), sC = try texture(mid, 1, .rg16Unorm)
+        let dY = try texture(dst, 0, .r16Unorm), dC = try texture(dst, 1, .rg16Unorm)
+        guard let enc = cb.makeComputeCommandEncoder() else { throw WarpError(errorDescription: "encoder") }
+        let srcMatrix = CVBufferCopyAttachment(src, kCVImageBufferYCbCrMatrixKey, nil) as? String
+        var L = lut.lut.params(fullRange: Self.isFullRange(CVPixelBufferGetPixelFormatType(src)), srcMatrix: srcMatrix,
+                               outMatrix: kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String)
+        enc.setComputePipelineState(pso)
+        for (i, t) in [sY, sC, dY, dC].enumerated() { enc.setTexture(CVMetalTextureGetTexture(t), index: i) }
+        enc.setTexture(lut.texture, index: 4)
+        enc.setBytes(&L, length: 4 * L.count, index: 0)
+        enc.dispatchThreads(MTLSize(width: CVPixelBufferGetWidth(dst) / 2, height: CVPixelBufferGetHeight(dst) / 2, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        enc.endEncoding()
+        // the graded frame is Rec.709 (as the export is tagged)
+        CVBufferSetAttachment(dst, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(dst, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(dst, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+        out.keep += [mid, sY, sC, dY, dC, lut]
+        out.lut = true
+        return out
+    }
+
+    func encodeWarp(_ cb: MTLCommandBuffer, src: CVPixelBuffer, dst: CVPixelBuffer, plan: PlanFile?, time: Double,
+                    settings: WarpSettings, neighbours: [Int: CVPixelBuffer] = [:]) throws -> Encoded {
         let fmt = CVPixelBufferGetPixelFormatType(src)
         let is8 = Self.is8bit(fmt)
         guard is8 || fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange else {

@@ -92,6 +92,8 @@ final class Clip: ObservableObject, Identifiable {
     @Published var engineBusy: Bool?
     @Published var notices: [String] = []
     @Published var elapsed: Double = 0
+    /// report.json's gyro-health block, if the engine wrote one (feature-detected; nil = show nothing).
+    @Published var gyroHealth: GyroHealth?
     /// Source volume facts (removable media warning).
     var volumeName: String?
     var onRemovableMedia = false
@@ -238,6 +240,19 @@ final class ExportJob: ObservableObject, Identifiable {
     let preset: ExportPreset
     let output: URL
     let planPath: String
+    var options = ExportOptions()
+    var info: ExportPlanInfo?
+    /// Lines sprender printed about the export options ("META kept djmd 3029 samples, ...").
+    @Published var notes: [String] = []
+    var isFinished: Bool { state != .queued && state != .running }
+    var failureMessage: String? { if case .failed(let m) = state { return m }; return nil }
+
+    /// `app_bridge render` arguments (unchanged from before the export options) and sprender's extra arguments.
+    var bridgeArgs: [String] {
+        ["render", clip.url.path, "--plan", planPath, "--out", output.path, "--codec", preset.codec,
+         "--bitrate-mbps", Fmt.mbps(info?.bitrateMbps ?? 180)]
+    }
+    var sprenderArgs: [String] { options.sprenderArgs(preset: preset) }
     @Published var state: State = .queued
     @Published var fraction: Double = 0
     @Published var message = ""
@@ -330,6 +345,21 @@ final class AppModel: ObservableObject {
     @Published var outputFolder: URL {
         didSet { Self.prefs.set(outputFolder.path, forKey: "outputFolder") }
     }
+    /// Size / aspect / frame rate / quality / LUT / metadata (Export.swift). Persisted as JSON.
+    @Published var exportOptions: ExportOptions {
+        didSet {
+            if let d = try? JSONEncoder().encode(exportOptions) { Self.prefs.set(d, forKey: "exportOptions") }
+            if exportOptions.lutPath != oldValue.lutPath || exportOptions.lutOn != oldValue.lutOn
+                || exportOptions.lutPreview != oldValue.lutPreview { updateLUT() }
+        }
+    }
+    @Published private(set) var lutError: String?
+    /// The loaded LUT (preview + snapshot); nil when off or unreadable.
+    @Published private(set) var previewLUT: PreviewLUT?
+    /// Clips picked for a batch (⌘-click / ⇧-click in the list); the inspector shows the batch panel for 2 or more.
+    @Published var batchSelection: Set<UUID> = []
+    /// The running (or last finished) batch.
+    @Published var batch: BatchRun?
     @Published var enginePath: String {
         didSet {
             EngineConfig.rootPath = enginePath
@@ -380,9 +410,52 @@ final class AppModel: ObservableObject {
         let movies = FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Movies")
         outputFolder = URL(fileURLWithPath: d.string(forKey: "outputFolder") ?? movies.appendingPathComponent("Stillpoint").path)
+        exportOptions = d.data(forKey: "exportOptions").flatMap { try? JSONDecoder().decode(ExportOptions.self, from: $0) } ?? ExportOptions()
         enginePath = EngineConfig.rootPath
         engineProblems = EngineConfig.problems()
         migrateInBackground()
+        updateLUT()
+    }
+
+    // MARK: LUT
+
+    func chooseLUT() {
+        let p = NSOpenPanel()
+        p.allowedContentTypes = [UTType(filenameExtension: "cube") ?? .data]
+        p.allowsOtherFileTypes = true
+        p.prompt = "Use LUT"
+        p.message = "Choose a 3D .cube LUT (for example DJI's D-Log M to Rec.709)"
+        if let cur = exportOptions.lutPath { p.directoryURL = URL(fileURLWithPath: cur).deletingLastPathComponent() }
+        if p.runModal() == .OK, let u = p.url { setLUT(u) }
+    }
+
+    func setLUT(_ url: URL?) {
+        var o = exportOptions
+        o.lutPath = url?.path
+        o.lutOn = url != nil
+        exportOptions = o
+    }
+
+    /// Load the LUT for the viewer (and check it parses: an unreadable LUT is reported, never silently skipped).
+    func updateLUT() {
+        guard let path = exportOptions.lutPath else { lutError = nil; previewLUT = nil; applyPreviewLUT(); return }
+        do {
+            let engine = try WarpEngine.shared()
+            if previewLUT?.url.path != path { previewLUT = try PreviewLUT(url: URL(fileURLWithPath: path), device: engine.device) }
+            lutError = engine.psoLUT == nil ? "app/renderer/post.metal not found: the viewer cannot show the LUT" : nil
+        } catch {
+            previewLUT = nil
+            lutError = "Cannot use this LUT: \(error.localizedDescription)"
+        }
+        applyPreviewLUT()
+    }
+
+    /// The LUT the viewer applies (nil = ungraded).
+    var activePreviewLUT: PreviewLUT? {
+        exportOptions.lutActive && exportOptions.lutPreview ? previewLUT : nil
+    }
+    private func applyPreviewLUT() {
+        if player.settings.lut !== activePreviewLUT { player.settings.lut = activePreviewLUT }
     }
 
     var selected: Clip? { clips.first { $0.id == selectedID } }
@@ -453,6 +526,7 @@ final class AppModel: ObservableObject {
     }
 
     func remove(_ clip: Clip) {
+        batchSelection.remove(clip.id)
         cancelAnalysis(clip)
         clips.removeAll { $0.id == clip.id }
         if selectedID == clip.id { selectedID = clips.first?.id }
@@ -518,6 +592,7 @@ final class AppModel: ObservableObject {
                     }
                 }
                 self.probesRunning -= 1
+                self.advanceBatch()
                 self.pumpProbes()
             }
             do { try job.start(); track(job) } catch {
@@ -553,6 +628,7 @@ final class AppModel: ObservableObject {
         c.manifest = m
         c.plan = plan
         c.applyParams(m.params)
+        c.gyroHealth = GyroHealth.load(c.analysisDir)
     }
 
     // MARK: selection / preview
@@ -708,6 +784,7 @@ final class AppModel: ObservableObject {
             }
             self.analysisRunning = nil
             self.cpuSample = nil
+            self.advanceBatch()
             self.pumpAnalysis()
             self.updateWatchdog()
         }
@@ -770,12 +847,22 @@ final class AppModel: ObservableObject {
 
     // MARK: export queue
 
-    func export(_ cs: [Clip]) {
+    @discardableResult
+    func export(_ cs: [Clip]) -> [ExportJob] {
         let fm = FileManager.default
         try? fm.createDirectory(at: outputFolder, withIntermediateDirectories: true)
+        var made: [ExportJob] = []
+        let o = exportOptions
         for c in cs where c.isAnalyzed {
             guard let m = c.manifest else { continue }
-            let stem = c.url.deletingPathExtension().lastPathComponent + "_stillpoint"
+            let info = o.info(for: c, preset: preset)
+            // the default export keeps its old name; other sizes / rates say what they are
+            var stem = c.url.deletingPathExtension().lastPathComponent + "_stillpoint"
+            if let i = info, o.size != "source" || o.aspect != "source" { stem += "_\(i.width)x\(i.height)" }
+            if let i = info, o.fps > 0, abs(i.fps - (c.probe?.fps ?? i.fps)) > 0.01 {
+                stem += i.slowMotion ? "_slowmo\(Int(i.fps.rounded()))" : "_\(Fmt.fpsShort(i.fps))fps"
+            }
+            if o.lutActive { stem += "_lut" }
             var out = outputFolder.appendingPathComponent(stem + ".mov")
             var k = 2
             let reserved = Set(exports.filter { $0.state == .queued || $0.state == .running }.map { $0.output.path })
@@ -783,13 +870,19 @@ final class AppModel: ObservableObject {
                 out = outputFolder.appendingPathComponent("\(stem) \(k).mov")
                 k += 1
             }
-            exports.append(ExportJob(clip: c, preset: preset, output: out, planPath: m.plan))
+            let job = ExportJob(clip: c, preset: preset, output: out, planPath: m.plan)
+            job.options = o
+            job.info = info
+            if o.lutActive && previewLUT == nil { job.state = .failed(lutError ?? "The LUT could not be loaded") }
+            exports.append(job)
+            made.append(job)
         }
         pumpExports()
+        return made
     }
 
     func cancelExport(_ e: ExportJob) {
-        if e.state == .queued { e.state = .cancelled }
+        if e.state == .queued { e.state = .cancelled; advanceBatch() }
         if e.state == .running { e.job?.cancel() }
     }
 
@@ -804,8 +897,20 @@ final class AppModel: ObservableObject {
         exportRunning = e
         e.state = .running
         e.message = "Starting the renderer…"
-        let job = BridgeJob(["render", e.clip.url.path, "--plan", e.planPath, "--out", e.output.path,
-                             "--codec", e.preset.codec, "--bitrate-mbps", "180"])
+        // free space for this export (the bridge checks too, but not for slow motion's longer output)
+        if let need = e.info?.expectedBytes, let free = freeBytes(at: e.output.deletingLastPathComponent()),
+           Double(free) < need * 1.1 + 1e9 {
+            e.state = .failed("Not enough free space: this export needs about \(Fmt.gb(Int64(need * 1.1))) (+1 GB margin), \(Fmt.gb(free)) free.")
+            exportRunning = nil
+            advanceBatch()
+            pumpExports()
+            return
+        }
+        let job = BridgeJob(e.bridgeArgs)
+        let extra = e.sprenderArgs
+        if !extra.isEmpty, let d = try? JSONSerialization.data(withJSONObject: extra), let js = String(data: d, encoding: .utf8) {
+            job.extraEnv["STILLPOINT_SPRENDER_ARGS"] = js
+        }
         e.job = job
         var failure: String?
         var cancelled = false
@@ -832,13 +937,20 @@ final class AppModel: ObservableObject {
                 else if let failure { e.state = .failed(failure) }
                 else if !exit.succeeded { e.state = .failed("Renderer stopped (\(exit.describe)). " + (exit.stderrTail.last ?? "")) }
                 else { e.state = .done; e.fraction = 1 }
+                // sprender's own report lines about the export options (the bridge forwards them to stderr)
+                e.notes = exit.stderrTail.compactMap { l in
+                    ["[sprender] META ", "[sprender] EXPORT ", "[sprender] export: "].contains { l.hasPrefix($0) }
+                        ? String(l.dropFirst("[sprender] ".count)) : nil
+                }
             }
             self.exportRunning = nil
+            self.advanceBatch()
             self.pumpExports()
         }
         do { try job.start(); track(job) } catch {
             e.state = .failed(error.localizedDescription)
             exportRunning = nil
+            advanceBatch()
             pumpExports()
         }
     }
@@ -860,4 +972,282 @@ final class AppModel: ObservableObject {
 
     /// For tests: process groups of every job this model started that still have live processes.
     var liveGroups: [pid_t] { allJobs.filter { $0.groupAlive }.map { $0.pid } }
+}
+
+// MARK: - Batch: analyze + export many clips with one click
+
+/// One click for many clips: each clip is analysed when it has no analysis for the current settings (one at a time,
+/// the normal analysis queue), then exported with the current export options (the export queue runs alongside the
+/// next analysis). Progress, cancel, and a summary at the end.
+@MainActor
+final class BatchRun: ObservableObject, Identifiable {
+    enum ItemState: Equatable {
+        case waiting, analyzing, exporting, done, failed(String), skipped(String), cancelled
+        var isTerminal: Bool {
+            switch self { case .waiting, .analyzing, .exporting: return false; default: return true }
+        }
+    }
+    @MainActor final class Item: ObservableObject, Identifiable {
+        nonisolated let id: UUID
+        let clip: Clip
+        @Published var state: ItemState = .waiting
+        var export: ExportJob?
+        var neededAnalysis = false
+        init(clip: Clip) { self.clip = clip; id = clip.id }
+    }
+    let id = UUID()
+    let items: [Item]
+    let started = Date()
+    @Published var finished: Date?
+    @Published var cancelled = false
+    init(clips: [Clip]) { items = clips.map { Item(clip: $0) } }
+
+    var isRunning: Bool { finished == nil }
+    var doneCount: Int { items.filter { $0.state == .done }.count }
+    var failed: [Item] { items.filter { if case .failed = $0.state { return true }; return false } }
+    var skipped: [Item] { items.filter { if case .skipped = $0.state { return true }; return false } }
+    var cancelledCount: Int { items.filter { $0.state == .cancelled }.count }
+    var bytes: Int64 { items.compactMap { $0.state == .done ? $0.export?.bytes : nil }.reduce(0, +) }
+    var current: Item? { items.first { $0.state == .analyzing && $0.clip.phase == .running } ?? items.first { $0.state == .exporting && $0.export?.state == .running } }
+
+    /// Overall progress: an analysis counts 3/4 of a clip that needs one, the export the rest.
+    var fraction: Double {
+        guard !items.isEmpty else { return 1 }
+        var sum = 0.0
+        for it in items {
+            let a = it.neededAnalysis ? 0.75 : 0.0
+            switch it.state {
+            case .waiting: break
+            case .analyzing: sum += a * (it.clip.phase == .running ? (it.clip.progress?.fraction ?? 0) : 0)
+            case .exporting: sum += a + (1 - a) * (it.export?.fraction ?? 0)
+            default: sum += 1
+            }
+        }
+        return min(1, sum / Double(items.count))
+    }
+    func status(_ it: Item) -> String {
+        switch it.state {
+        case .waiting: return it.clip.probe == nil ? "Reading clip…" : "Waiting"
+        case .analyzing:
+            if it.clip.phase == .running { return "Analyzing \(Int(((it.clip.progress?.fraction ?? 0) * 100).rounded()))%" }
+            return "Queued for analysis"
+        case .exporting:
+            if let e = it.export, e.state == .running { return "Exporting \(Int((e.fraction * 100).rounded()))%" }
+            return "Queued for export"
+        case .done: return "Exported" + (it.export?.bytes.map { " · " + Fmt.bytes($0) } ?? "")
+        case .failed(let m): return m
+        case .skipped(let m): return "Skipped: " + m
+        case .cancelled: return "Cancelled"
+        }
+    }
+    var summary: String {
+        var parts = ["\(doneCount) of \(items.count) exported"]
+        if !failed.isEmpty { parts.append("\(failed.count) failed") }
+        if !skipped.isEmpty { parts.append("\(skipped.count) skipped") }
+        if cancelledCount > 0 { parts.append("\(cancelledCount) cancelled") }
+        if bytes > 0 { parts.append(Fmt.bytes(bytes)) }
+        if let f = finished { parts.append(Fmt.duration(f.timeIntervalSince(started))) }
+        return parts.joined(separator: " · ")
+    }
+}
+
+extension AppModel {
+    /// The clips the batch panel acts on: the ⌘/⇧-clicked set, in list order.
+    var batchClips: [Clip] { clips.filter { batchSelection.contains($0.id) } }
+
+    /// List click with modifiers: ⌘ toggles a clip in the batch selection, ⇧ extends it from the selected clip.
+    func click(_ c: Clip, command: Bool, shift: Bool) {
+        if command {
+            if batchSelection.isEmpty, let s = selectedID, s != c.id { batchSelection.insert(s) }
+            if batchSelection.contains(c.id) { batchSelection.remove(c.id) } else { batchSelection.insert(c.id) }
+            selectedID = c.id
+        } else if shift, let s = selectedID, let a = clips.firstIndex(where: { $0.id == s }),
+                  let b = clips.firstIndex(where: { $0.id == c.id }) {
+            batchSelection.formUnion(clips[min(a, b)...max(a, b)].map(\.id))
+            selectedID = c.id
+        } else {
+            batchSelection = []
+            selectedID = c.id
+        }
+    }
+    func selectAllForBatch() { batchSelection = Set(clips.map(\.id)) }
+
+    /// Analyze (where needed) and export every clip, one click.
+    func runBatch(_ cs: [Clip]) {
+        guard !cs.isEmpty, batch?.isRunning != true else { return }
+        let b = BatchRun(clips: cs)
+        batch = b
+        for it in b.items { start(it) }
+        advanceBatch()
+    }
+
+    private func start(_ it: BatchRun.Item) {
+        let c = it.clip
+        if c.probe == nil {
+            if let e = c.probeError { it.state = .skipped(e) } else { it.state = .waiting }
+            return
+        }
+        guard c.probe?.supported == true else { it.state = .skipped(c.probe?.gyro.label ?? "not supported"); return }
+        if c.isAnalyzed && !c.settingsChanged {
+            exportItem(it)
+        } else if c.isBusy {
+            it.neededAnalysis = true
+            it.state = .analyzing                     // already queued / running: wait for it
+        } else {
+            it.neededAnalysis = true
+            analyze(c)
+            if case .failed(let f) = c.phase { it.state = .failed(f.title + ": " + f.message) } else { it.state = .analyzing }
+        }
+    }
+
+    private func exportItem(_ it: BatchRun.Item) {
+        guard let job = export([it.clip]).first else { it.state = .failed("No analysis to export"); return }
+        it.export = job
+        it.state = .exporting
+    }
+
+    /// Move every batch item along (called whenever a probe, an analysis or an export ends).
+    func advanceBatch() {
+        guard let b = batch, b.isRunning else { return }
+        for it in b.items where !it.state.isTerminal {
+            let c = it.clip
+            switch it.state {
+            case .waiting:
+                if b.cancelled { it.state = .cancelled } else if c.probe != nil || c.probeError != nil {
+                    if let e = c.probeError, c.probe == nil { it.state = .skipped(e) } else { start(it) }
+                }
+            case .analyzing:
+                switch c.phase {
+                case .running, .queued: break
+                case .failed(let f): it.state = .failed(f.title + ": " + f.message)
+                case .cancelled: it.state = .cancelled
+                case .idle:
+                    if b.cancelled { it.state = .cancelled }
+                    else if c.isAnalyzed && !c.settingsChanged { exportItem(it) }
+                    else { it.state = .failed("Analysis finished without a usable plan") }
+                }
+            case .exporting:
+                guard let e = it.export else { it.state = .failed("export missing"); break }
+                switch e.state {
+                case .done: it.state = .done
+                case .failed(let m): it.state = .failed("Export failed: " + m)
+                case .cancelled: it.state = .cancelled
+                default: break
+                }
+            default: break
+            }
+        }
+        if b.items.allSatisfy({ $0.state.isTerminal }) { b.finished = Date() }
+        b.objectWillChange.send()
+    }
+
+    func cancelBatch() {
+        guard let b = batch, b.isRunning else { return }
+        b.cancelled = true
+        for it in b.items where !it.state.isTerminal {
+            switch it.state {
+            case .analyzing: cancelAnalysis(it.clip)
+            case .exporting: if let e = it.export { cancelExport(e) }
+            default: break
+            }
+            if it.state == .waiting || (it.state == .analyzing && it.clip.phase != .running)
+                || (it.state == .exporting && it.export?.state != .running) { it.state = .cancelled }
+        }
+        advanceBatch()
+    }
+    func dismissBatch() { if batch?.isRunning != true { batch = nil } }
+}
+
+// MARK: - Gyro health (report.json, feature-detected)
+
+/// A gyro-health block in report.json (engine/stillpoint/gyrohealth.py health_summary: the O4 Pro false-burst
+/// detector), shown only when the engine wrote one and actually checked the clip (status 'not_checked' = nothing).
+/// Accepted keys: report['gyro_health'] (or report['summary']['gyro_health'], 'gyro_bursts', 'imu_health').
+/// A dict gives: status / state / verdict, message / detail / summary (or error), the known fields with labels, and
+/// other scalar fields as rows; lists (the burst list) are not shown.
+struct GyroHealth: Equatable {
+    var status: String?
+    var message: String?
+    var rows: [(String, String)]
+    var level: String {           // good | warn | bad | info
+        let s = (status ?? "").lowercased()
+        if ["ok", "good", "clean", "healthy", "pass", "none"].contains(s) { return "good" }
+        if s.contains("repaired") || s.contains("fixed") { return "warn" }
+        if ["bad", "fail", "error", "corrupt", "found"].contains(where: { s.contains($0) }) { return "bad" }
+        if ["warn", "suspect", "burst", "detected", "repaired", "fixed"].contains(where: { s.contains($0) }) { return "warn" }
+        return "info"
+    }
+    static func == (a: GyroHealth, b: GyroHealth) -> Bool {
+        a.status == b.status && a.message == b.message && a.rows.map { $0.0 + "=" + $0.1 } == b.rows.map { $0.0 + "=" + $0.1 }
+    }
+
+    static let keys = ["gyro_health", "gyro_bursts", "imu_health"]
+
+    static func load(_ dir: URL) -> GyroHealth? {
+        guard let d = try? Data(contentsOf: dir.appendingPathComponent("report.json")),
+              let r = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return nil }
+        return from(report: r)
+    }
+
+    static func from(report r: [String: Any]) -> GyroHealth? {
+        let summary = r["summary"] as? [String: Any]
+        for k in keys {
+            if let v = r[k] ?? summary?[k], !(v is NSNull) { return parse(v) }
+        }
+        return nil
+    }
+
+    static func parse(_ v: Any) -> GyroHealth? {
+        if let s = v as? String { return GyroHealth(status: nil, message: s, rows: []) }
+        if let b = v as? Bool { return GyroHealth(status: b ? "ok" : "warn", message: nil, rows: []) }
+        guard let d = v as? [String: Any], !d.isEmpty else { return nil }
+        func str(_ ks: [String]) -> String? { ks.lazy.compactMap { d[$0] as? String }.first }
+        let status = str(["status", "state", "verdict", "level"])
+        if status == "not_checked" { return nil }                  // the engine had nothing to check on this camera
+        let message = str(["message", "detail", "summary", "note", "label"]) ?? str(["error"])
+        let skip: Set<String> = ["status", "state", "verdict", "level", "message", "detail", "summary", "note", "label",
+                                 "error", "checked", "camera", "reason"]
+        // gyrohealth.health_summary's fields, in reading order, with labels
+        let known: [(String, String, String)] = [("n_bursts", "False bursts", ""), ("bursts_per_min", "Per minute", ""),
+                                                 ("false_rotation_deg_total", "False rotation, total", "°"),
+                                                 ("max_burst_deg", "Largest burst", "°"),
+                                                 ("max_attitude_change_deg", "Largest correction", "°"),
+                                                 ("repaired", "Removed before stabilizing", "")]
+        var rows: [(String, String)] = []
+        for (k, label, unit) in known { if let v = d[k], let s = scalar(v) { rows.append((label, s + unit)) } }
+        if let v = d["vision"] as? [String: Any], let c = v["jump_guard_candidates"].flatMap(scalar) {
+            rows.append(("Jump guard", "\(v["jump_guard_fixed"].flatMap(scalar) ?? "0") of \(c) jumps fixed"))
+        }
+        let knownKeys = Set(known.map(\.0) + ["vision"])
+        for k in d.keys.sorted() where !skip.contains(k) && !knownKeys.contains(k) && !(d[k] is [Any]) {
+            guard rows.count < 8, let s = scalar(d[k]!) else { continue }
+            rows.append((humanize(k), s))
+        }
+        if status == nil && message == nil && rows.isEmpty { return nil }
+        return GyroHealth(status: status, message: message, rows: rows)
+    }
+
+    static func scalar(_ v: Any) -> String? {
+        if let b = v as? Bool { return b ? "yes" : "no" }
+        if let n = v as? NSNumber {
+            let x = n.doubleValue
+            if x == x.rounded() && abs(x) < 1e9 { return String(Int(x)) }
+            return abs(x) >= 100 ? String(format: "%.0f", x) : String(format: "%.3g", x)
+        }
+        if let s = v as? String { return s.count <= 48 ? s : String(s.prefix(47)) + "…" }
+        if let a = v as? [Any] { return "\(a.count)" }
+        return nil
+    }
+
+    /// "n_bursts" -> "Bursts", "max_deg_s" -> "Max (°/s)", "burst_frac" -> "Burst (fraction)".
+    static func humanize(_ k: String) -> String {
+        var parts = k.split(separator: "_").map(String.init)
+        var unit = ""
+        let units: [String: String] = ["deg": "°", "dps": "°/s", "s": "s", "ms": "ms", "hz": "Hz", "px": "px", "pct": "%", "frac": "fraction"]
+        if parts.count >= 3, parts.suffix(2) == ["deg", "s"] { unit = "°/s"; parts.removeLast(2) }
+        else if parts.count >= 2, let u = units[parts.last!.lowercased()] { unit = u; parts.removeLast() }
+        if parts.first == "n" && parts.count > 1 { parts.removeFirst() }
+        let name = parts.joined(separator: " ").capitalizedFirst
+        return unit.isEmpty ? name : "\(name) (\(unit))"
+    }
 }

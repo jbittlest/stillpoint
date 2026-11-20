@@ -11,6 +11,18 @@
 //                 [--shader path/to/warp.metal] [--iters 3] [--no-audio] [--no-write] [--inflight 3]
 //                 [--dump-frames i,j,...] [--dump-dir DIR] [--zero-base] [--quiet] [--no-progress] [--no-fill]
 //                 [--no-mesh] [--blur plan.spblur]
+//                 [--out-size source|2.7k|1440p|1080p|720p|w<N>] [--aspect source|16:9|4:3|1:1|4:5|9:16]
+//                 [--fps F [--slowmo]] [--lut file.cube] [--keep-dji-meta] [--prores-profile hq|422|lt]
+//                 [--post-shader post.metal]
+// Extra arguments can also come from the environment: STILLPOINT_SPRENDER_ARGS = a JSON array of strings, appended
+// to the command line (Stillpoint.app passes its export options this way through `app_bridge render`).
+// EXPORT OPTIONS (app/renderer/ExportShared.swift, post.metal). Without them the output is the plan's output frame,
+// exactly as before. --out-size / --aspect: a centred crop of the stabilised frame (aspect) scaled to the size
+// (pp_resize_h/v: separable Lanczos-3, widened by the downscale factor). --fps: frame selection (nearest source frame
+// per output instant, no blending); --slowmo with a lower rate plays every source frame at that rate (no audio).
+// --lut: a .cube 3D LUT applied after the resize (pp_lut, Y'CbCr -> R'G'B' -> LUT -> Y'CbCr; the output is tagged
+// Rec.709). --keep-dji-meta: the source's djmd / dbgi tracks are copied into the export afterwards (DJIMeta.swift;
+// real-time exports only). --prores-profile picks the ProRes flavour for --codec prores (default hq).
 // --blur: synthetic shutter sidecar (engine/stillpoint/synth_blur.py): frames whose record has >= 2 taps are rendered
 //   with sp_warp_luma_blur / sp_warp_chroma_blur (the same frame warped along the virtual path, averaged).
 // Plans with the mesh extension (engine/stillpoint/plan_io.py, flags bit 1) are rendered with the *_mesh kernels
@@ -38,7 +50,14 @@ import Metal
 import VideoToolbox
 
 setvbuf(stdout, nil, _IOLBF, 0)
-let args = CommandLine.arguments
+let envArgs: [String] = {
+    guard let s = ProcessInfo.processInfo.environment["STILLPOINT_SPRENDER_ARGS"], !s.isEmpty else { return [] }
+    guard let d = s.data(using: .utf8), let a = try? JSONSerialization.jsonObject(with: d) as? [String] else {
+        FileHandle.standardError.write("STILLPOINT_SPRENDER_ARGS is not a JSON array of strings\n".data(using: .utf8)!); exit(2)
+    }
+    return a
+}()
+let args = CommandLine.arguments + envArgs
 func opt(_ name: String, _ def: String) -> String {
     if let i = args.firstIndex(of: name), i + 1 < args.count { return args[i + 1] }
     return def
@@ -65,6 +84,13 @@ let showProgress = !quiet && !args.contains("--no-progress")
 let dumpFrames = Set(opt("--dump-frames", "").split(separator: ",").compactMap { Int($0) })
 let dumpDir = URL(fileURLWithPath: opt("--dump-dir", "."))
 guard ["hevc10", "hevc10-speed", "prores"].contains(codec) else { die("unknown --codec \(codec)") }
+let proresProfile = opt("--prores-profile", "hq")
+guard ["hq", "422", "lt"].contains(proresProfile) else { die("unknown --prores-profile \(proresProfile)") }
+let outSizeOpt = opt("--out-size", "source"), aspectOpt = opt("--aspect", "source")
+let fpsOpt = Double(opt("--fps", "0")) ?? 0
+let slowmoOpt = args.contains("--slowmo")
+let lutPath = opt("--lut", "")
+let keepMeta = args.contains("--keep-dji-meta")
 let kernelId: Float
 switch kernelName {
 case "lanczos3": kernelId = 0
@@ -100,6 +126,12 @@ if hasMesh {
           planData.count >= meshOff + planN * meshFrameBytes else { die("corrupt plan mesh block") }
 }
 for i in 1..<max(planN, 1) where planPTS[i] <= planPTS[i - 1] { die("plan PTS not strictly increasing at record \(i)") }
+guard let geo = ExportGeometry.output(planW: outW, planH: outH, size: outSizeOpt, aspect: aspectOpt) else {
+    die("bad --out-size \(outSizeOpt) / --aspect \(aspectOpt)")
+}
+let finW = geo.outW, finH = geo.outH          // the encoded frame (= outW x outH without --out-size / --aspect)
+let doResize = !geo.isIdentity
+let lut: CubeLUT? = lutPath.isEmpty ? nil : { do { return try CubeLUT.load(URL(fileURLWithPath: lutPath)) } catch { die("--lut: \(error.localizedDescription)") } }()
 
 // FILL section (flags bit 0, see engine/stillpoint/plan_io.py)
 let fillOff = hdrBytes + planN * recBytes
@@ -187,6 +219,38 @@ let psoYm = hasMesh ? try device.makeComputePipelineState(function: lib.makeFunc
 let psoCm = hasMesh ? try device.makeComputePipelineState(function: lib.makeFunction(name: "sp_warp_chroma_mesh")!) : psoC
 let psoMapM = hasMesh ? try device.makeComputePipelineState(function: lib.makeFunction(name: "sp_coord_map_mesh")!) : psoMap
 let queue = device.makeCommandQueue()!
+// post-processing kernels (app/renderer/post.metal): only compiled when an export option needs them
+func postShaderPath() -> String {
+    let explicit = opt("--post-shader", "")
+    if !explicit.isEmpty { return explicit }
+    let exe = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().deletingLastPathComponent()
+    for c in [exe.appendingPathComponent("post.metal"), exe.appendingPathComponent("../post.metal")]
+    where FileManager.default.fileExists(atPath: c.standardizedFileURL.path) { return c.standardizedFileURL.path }
+    die("cannot find app/renderer/post.metal (use --post-shader)")
+}
+var psoRH: MTLComputePipelineState?, psoRV: MTLComputePipelineState?, psoLUT: MTLComputePipelineState?
+var lutTex: MTLTexture?
+if doResize || lut != nil {
+    let src = try String(contentsOfFile: postShaderPath(), encoding: .utf8)
+    let plib: MTLLibrary
+    do { plib = try device.makeLibrary(source: src, options: copts) } catch { die("post shader compile failed: \(error)") }
+    psoRH = try device.makeComputePipelineState(function: plib.makeFunction(name: "pp_resize_h")!)
+    psoRV = try device.makeComputePipelineState(function: plib.makeFunction(name: "pp_resize_v")!)
+    psoLUT = try device.makeComputePipelineState(function: plib.makeFunction(name: "pp_lut")!)
+}
+if let lut {
+    let td = MTLTextureDescriptor()
+    td.textureType = .type3D; td.pixelFormat = .rgba32Float
+    td.width = lut.size; td.height = lut.size; td.depth = lut.size
+    td.usage = .shaderRead; td.storageMode = .shared
+    let t = device.makeTexture(descriptor: td)!
+    let data = lut.rgba
+    data.withUnsafeBytes { raw in
+        t.replace(region: MTLRegionMake3D(0, 0, 0, lut.size, lut.size, lut.size), mipmapLevel: 0, slice: 0,
+                  withBytes: raw.baseAddress!, bytesPerRow: 16 * lut.size, bytesPerImage: 16 * lut.size * lut.size)
+    }
+    lutTex = t
+}
 var texCache: CVMetalTextureCache?
 CVMetalTextureCacheCreate(nil, nil, device, nil, &texCache)
 func makeTex(_ pb: CVPixelBuffer, _ plane: Int, _ fmt: MTLPixelFormat) -> CVMetalTexture {
@@ -239,6 +303,20 @@ guard startFrame >= 0 && startFrame < nSrc else { die("--start-frame \(startFram
 let lastFrame = nFramesReq > 0 ? min(nSrc - 1, startFrame + nFramesReq - 1) : nSrc - 1
 let windowFrames = lastFrame - startFrame + 1
 let winStart = srcPTS[startFrame], winEnd = srcPTS[lastFrame]
+// --fps: output frames per window source frame (offsets from the window start, seconds); nil = every frame at its PTS
+let outTS: CMTimeScale = 120000        // exact for 24/25/30/50/60 and their N*1000/1001 rates
+var schedule: FrameSchedule.Result?
+var outTimes: [[Double]] = []          // per window frame (index si - startFrame)
+if fpsOpt > 0 {
+    let sch = FrameSchedule.build(pts: Array(srcPTS[startFrame...lastFrame]), frameDur: frameDur, fps: fpsOpt, slowMotion: slowmoOpt)
+    if abs(sch.fps * frameDur - 1) >= FrameSchedule.sameRateTol || sch.slowMotion {
+        schedule = sch
+        outTimes = [[Double]](repeating: [], count: windowFrames)
+        for (i, k) in sch.source.enumerated() { outTimes[k].append(sch.time[i]) }
+    }
+}
+let outFps: Double = schedule?.fps ?? Double(fps)
+let slowmo = schedule?.slowMotion ?? false
 
 // plan record of each window frame, and the source frame of each fill source (by PTS, like the main frames)
 func recOf(_ si: Int) -> Int? {
@@ -273,6 +351,11 @@ let decFirst = max(0, startFrame - fillRadius), decLast = min(nSrc - 1, lastFram
 if !quiet {
     print("input \(W)x\(H) \(fps) fps codec=\(subtype.fourcc) \(is8 ? "8" : "10")-bit fullRange=\(fullRange) primaries=\(prim) transfer=\(trc) matrix=\(mat) frames=\(nSrc) timescale=\(srcTS)")
     print("plan \(planN) records, out \(outW)x\(outH), rows \(nRows), lens \(lensModel == 1 ? "kb4" : "pinhole"); window frames \(startFrame)...\(lastFrame); kernel \(kernelName); shader \(shaderFile)" + (hasMesh ? "; mesh \(meshNX)x\(meshNY)" : ""))
+    if doResize || schedule != nil || lut != nil {
+        print("export: \(finW)x\(finH)" + (doResize ? String(format: " from crop %.1f,%.1f %dx%d", geo.cropX, geo.cropY, geo.cropW, geo.cropH) : "")
+              + (schedule.map { String(format: "; %.3f fps %@, %d output frames", $0.fps, $0.slowMotion ? "slow motion" : "frame selection", $0.source.count) } ?? "")
+              + (lut.map { "; LUT \($0.title) (\($0.size)^3)" } ?? ""))
+    }
     if useFill { print("fill: \(nFillFrames)/\(windowFrames) frames, \(nFillSources) sources, ring radius \(fillRadius) frames, mesh \(meshW)x\(meshH); decode \(decFirst)...\(decLast)") }
 }
 
@@ -292,7 +375,7 @@ let vOut = AVAssetReaderTrackOutput(track: vTrack, outputSettings: [
 vOut.alwaysCopiesSampleData = false
 reader.add(vOut)
 var aOut: AVAssetReaderTrackOutput?
-if let aTrack, !noWrite {
+if let aTrack, !noWrite, !slowmo {
     let o = AVAssetReaderTrackOutput(track: aTrack, outputSettings: nil)  // compressed passthrough
     o.alwaysCopiesSampleData = false
     reader.add(o); aOut = o
@@ -303,10 +386,32 @@ if let aTrack, !noWrite {
 let outPF: OSType = fullRange ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
 let pbAttrs: [String: Any] = [
     kCVPixelBufferPixelFormatTypeKey as String: outPF,
-    kCVPixelBufferWidthKey as String: outW, kCVPixelBufferHeightKey as String: outH,
+    kCVPixelBufferWidthKey as String: finW, kCVPixelBufferHeightKey as String: finH,
     kCVPixelBufferMetalCompatibilityKey as String: true,
     kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
 ]
+// scratch frames between the warp and the post passes
+func makePool(_ w: Int, _ h: Int) -> CVPixelBufferPool {
+    var a = pbAttrs
+    a[kCVPixelBufferWidthKey as String] = w; a[kCVPixelBufferHeightKey as String] = h
+    var p: CVPixelBufferPool?
+    CVPixelBufferPoolCreate(nil, nil, a as CFDictionary, &p)
+    return p!
+}
+let warpPool: CVPixelBufferPool? = (doResize || lut != nil) ? makePool(outW, outH) : nil
+let resizedPool: CVPixelBufferPool? = (doResize && lut != nil) ? makePool(finW, finH) : nil
+// resize intermediates (all source rows x output columns), one per plane; Metal orders their reuse across frames
+func floatTex(_ w: Int, _ h: Int) -> MTLTexture {
+    let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rg32Float, width: w, height: h, mipmapped: false)
+    td.usage = [.shaderRead, .shaderWrite]; td.storageMode = .private
+    return device.makeTexture(descriptor: td)!
+}
+let midY: MTLTexture? = doResize ? floatTex(finW, outH) : nil
+let midC: MTLTexture? = doResize ? floatTex(finW / 2, outH / 2) : nil
+// the LUT's output is Rec.709 (a "to Rec.709" grade): decode with the source matrix, encode and tag as BT.709
+let outPrim = lut != nil ? (kCMFormatDescriptionColorPrimaries_ITU_R_709_2 as String) : prim
+let outTrc = lut != nil ? (kCMFormatDescriptionTransferFunction_ITU_R_709_2 as String) : trc
+let outMat = lut != nil ? (kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2 as String) : mat
 var writer: AVAssetWriter?
 var vIn: AVAssetWriterInput?
 var aIn: AVAssetWriterInput?
@@ -315,16 +420,17 @@ if !noWrite {
     try? FileManager.default.removeItem(at: outURL)
     let ft: AVFileType = outURL.pathExtension.lowercased() == "mp4" ? .mp4 : .mov
     let w = try AVAssetWriter(outputURL: outURL, fileType: ft)
-    let color: [String: Any] = [AVVideoColorPrimariesKey: prim, AVVideoTransferFunctionKey: trc, AVVideoYCbCrMatrixKey: mat]
-    var vs: [String: Any] = [AVVideoWidthKey: outW, AVVideoHeightKey: outH, AVVideoColorPropertiesKey: color]
+    let color: [String: Any] = [AVVideoColorPrimariesKey: outPrim, AVVideoTransferFunctionKey: outTrc, AVVideoYCbCrMatrixKey: outMat]
+    var vs: [String: Any] = [AVVideoWidthKey: finW, AVVideoHeightKey: finH, AVVideoColorPropertiesKey: color]
     if codec == "prores" {
-        vs[AVVideoCodecKey] = AVVideoCodecType.proRes422HQ
+        vs[AVVideoCodecKey] = proresProfile == "lt" ? AVVideoCodecType.proRes422LT
+            : proresProfile == "422" ? AVVideoCodecType.proRes422 : AVVideoCodecType.proRes422HQ
     } else {
         vs[AVVideoCodecKey] = AVVideoCodecType.hevc
         var cp: [String: Any] = [
             AVVideoAverageBitRateKey: bitrate,
             AVVideoProfileLevelKey: kVTProfileLevel_HEVC_Main10_AutoLevel as String,
-            AVVideoExpectedSourceFrameRateKey: Int(fps.rounded()),
+            AVVideoExpectedSourceFrameRateKey: Int(outFps.rounded()),
         ]
         if codec == "hevc10-speed" { cp[kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality as String] = true }
         vs[AVVideoCompressionPropertiesKey] = cp
@@ -333,8 +439,8 @@ if !noWrite {
     vi.expectsMediaDataInRealTime = false
     vi.transform = try await vTrack.load(.preferredTransform)
     // AVAssetWriter's default track timescale (600) re-quantises 1001/60000 s frames -> keep the source timescale.
-    vi.mediaTimeScale = srcTS
-    w.movieTimeScale = srcTS
+    vi.mediaTimeScale = schedule != nil ? outTS : srcTS
+    w.movieTimeScale = schedule != nil ? outTS : srcTS
     let ad = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: vi, sourcePixelBufferAttributes: pbAttrs)
     w.add(vi)
     if let aTrack, aOut != nil {
@@ -388,7 +494,7 @@ func setMats(_ enc: MTLComputeCommandEncoder, record r: Int, index: Int) {
 struct Pending { let cb: MTLCommandBuffer; let pb: CVPixelBuffer; let src: CVPixelBuffer; let pts: CMTime
                  let srcIdx: Int; let rec: Int; let map: MTLBuffer?; let keep: [AnyObject] }
 var pending: [Pending] = []
-var nIn = 0, nOut = 0, nSkipNoPlan = 0, nSkipWindow = 0
+var nIn = 0, nOut = 0, nSkipNoPlan = 0, nSkipWindow = 0, nSkipFps = 0, nWritten = 0
 var lastProgress = Date.distantPast
 /// Machine-readable progress for the app (app_bridge.parse_sprender_line): frames of the window handled so far.
 func reportProgress(final: Bool = false) {
@@ -396,7 +502,7 @@ func reportProgress(final: Bool = false) {
     let now = Date()
     guard final || now.timeIntervalSince(lastProgress) >= 0.5 else { return }
     lastProgress = now
-    let done = final ? windowFrames : min(nOut + nSkipNoPlan, windowFrames)
+    let done = final ? windowFrames : min(nOut + nSkipNoPlan + nSkipFps, windowFrames)
     print("PROGRESS frame=\(done) total=\(windowFrames)")
 }
 var gpuTime = 0.0
@@ -445,7 +551,66 @@ func drain(eos: Bool) -> [Pending] {
     return out
 }
 
+func newPB(_ pool: CVPixelBufferPool) -> CVPixelBuffer {
+    var pb: CVPixelBuffer?
+    CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pb)
+    guard let pb else { die("pixel buffer pool exhausted") }
+    return pb
+}
+
+/// Export options after the warp: resize / crop (pp_resize_h, pp_resize_v) and the LUT (pp_lut) into `final`.
+func encodePost(_ cb: MTLCommandBuffer, warped: CVPixelBuffer, final: CVPixelBuffer, keep: inout [AnyObject]) {
+    var cur = warped
+    let tg = MTLSize(width: 16, height: 16, depth: 1)
+    if doResize, let psoRH, let psoRV, let midY, let midC {
+        let target = (lut != nil) ? newPB(resizedPool!) : final
+        keep.append(target)
+        let sx = Double(geo.cropW) / Double(finW), sy = Double(geo.cropH) / Double(finH)
+        let enc = cb.makeComputeCommandEncoder()!
+        for plane in 0..<2 {
+            let isY = plane == 0
+            let fmt: MTLPixelFormat = isY ? .r16Unorm : .rg16Unorm
+            let sT = makeTex(cur, plane, fmt), dT = makeTex(target, plane, fmt)
+            keep += [sT, dT]
+            let srcW = isY ? outW : outW / 2, srcH = isY ? outH : outH / 2
+            let dW = isY ? finW : finW / 2, dH = isY ? finH : finH / 2
+            // src = A * dst + B (plane pixels); chroma is left-sited horizontally, centred vertically (= warp.metal)
+            let bx = isY ? geo.cropX + 0.5 * sx - 0.5 : (geo.cropX + 0.5 * sx - 0.5) / 2
+            let by = isY ? geo.cropY + 0.5 * sy - 0.5 : (geo.cropY + sy - 1) / 2
+            var RH: [Float] = [Float(sx), Float(bx), Float(max(sx, 1)), Float(srcW)]
+            var RV: [Float] = [Float(sy), Float(by), Float(max(sy, 1)), Float(srcH)]
+            let mid = isY ? midY : midC
+            enc.setComputePipelineState(psoRH)
+            enc.setTexture(CVMetalTextureGetTexture(sT), index: 0)
+            enc.setTexture(mid, index: 1)
+            enc.setBytes(&RH, length: 16, index: 0)
+            enc.dispatchThreads(MTLSize(width: dW, height: srcH, depth: 1), threadsPerThreadgroup: tg)
+            enc.setComputePipelineState(psoRV)
+            enc.setTexture(mid, index: 0)
+            enc.setTexture(CVMetalTextureGetTexture(dT), index: 1)
+            enc.setBytes(&RV, length: 16, index: 0)
+            enc.dispatchThreads(MTLSize(width: dW, height: dH, depth: 1), threadsPerThreadgroup: tg)
+        }
+        enc.endEncoding()
+        cur = target
+    }
+    if let lut, let psoLUT, let lutTex {
+        let enc = cb.makeComputeCommandEncoder()!
+        let sY = makeTex(cur, 0, .r16Unorm), sC = makeTex(cur, 1, .rg16Unorm)
+        let dY = makeTex(final, 0, .r16Unorm), dC = makeTex(final, 1, .rg16Unorm)
+        keep += [sY, sC, dY, dC]
+        var L = lut.params(fullRange: fullRange, srcMatrix: mat, outMatrix: outMat)
+        enc.setComputePipelineState(psoLUT)
+        for (i, t) in [sY, sC, dY, dC].enumerated() { enc.setTexture(CVMetalTextureGetTexture(t), index: i) }
+        enc.setTexture(lutTex, index: 4)
+        enc.setBytes(&L, length: 4 * L.count, index: 0)
+        enc.dispatchThreads(MTLSize(width: finW / 2, height: finH / 2, depth: 1), threadsPerThreadgroup: tg)
+        enc.endEncoding()
+    }
+}
+
 func encodeOut(_ si: Int) -> Pending? {
+    if schedule != nil && outTimes[si - startFrame].isEmpty { nSkipFps += 1; reportProgress(); return nil }   // --fps drops it
     guard let fr = ring[si] else { nMissing += 1; return nil }
     let src = fr.pb, sb = fr.sb
     let pts = CMSampleBufferGetPresentationTimeStamp(sb)
@@ -454,11 +619,10 @@ func encodeOut(_ si: Int) -> Pending? {
         nSkipNoPlan += 1; reportProgress(); return nil
     }
     worstMatch = max(worstMatch, abs(planPTS[r] - ts))
-    var dst: CVPixelBuffer?
-    let pool = adaptor?.pixelBufferPool ?? ownPool!
-    CVPixelBufferPoolCreatePixelBuffer(nil, pool, &dst)
-    guard let dst else { die("pixel buffer pool exhausted") }
+    let finalPB = newPB(adaptor?.pixelBufferPool ?? ownPool!)
+    let dst = warpPool.map { newPB($0) } ?? finalPB     // the warp's output (plan size); = the encoded frame without post passes
     CVBufferPropagateAttachments(src, dst)
+    if dst !== finalPB { CVBufferPropagateAttachments(src, finalPB) }
     let sY = fr.tY, sC = fr.tC
     let dY = makeTex(dst, 0, .r16Unorm), dC = makeTex(dst, 1, .rg16Unorm)
     let cb = queue.makeCommandBuffer()!
@@ -552,9 +716,10 @@ func encodeOut(_ si: Int) -> Pending? {
         enc.dispatchThreads(MTLSize(width: outW, height: outH, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
     }
     enc.endEncoding()
+    if dst !== finalPB { keep.append(dst); encodePost(cb, warped: dst, final: finalPB, keep: &keep) }
     cb.commit()
     nIn += 1
-    return Pending(cb: cb, pb: dst, src: src, pts: pts, srcIdx: si, rec: r, map: mapBuf, keep: keep)
+    return Pending(cb: cb, pb: finalPB, src: src, pts: pts, srcIdx: si, rec: r, map: mapBuf, keep: keep)
 }
 
 func dumpPlane(_ pb: CVPixelBuffer, _ plane: Int, _ url: URL) {
@@ -581,7 +746,7 @@ func dump(_ p: Pending) {
     dumpPlane(p.src, 1, URL(fileURLWithPath: pre.path + "_src_uv.raw"))
     if let m = p.map { try! Data(bytes: m.contents(), count: m.length).write(to: URL(fileURLWithPath: pre.path + "_coords.f32")) }
     let meta: [String: Any] = ["src_index": p.srcIdx, "pts": p.pts.seconds, "plan_record": p.rec, "plan_pts": planPTS[p.rec],
-                               "out_w": outW, "out_h": outH, "src_w": W, "src_h": H, "src_bits": is8 ? 8 : 10,
+                               "out_w": finW, "out_h": finH, "src_w": W, "src_h": H, "src_bits": is8 ? 8 : 10,
                                "kernel": kernelName, "iters": iters]
     try! JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted, .sortedKeys]).write(to: URL(fileURLWithPath: pre.path + ".json"))
 }
@@ -592,19 +757,27 @@ func retire(_ p: Pending) {
     gpuTime += p.cb.gpuEndTime - p.cb.gpuStartTime
     if dumpFrames.contains(p.srcIdx) { dump(p) }
     if let ad = adaptor {
-        if !ad.append(p.pb, withPresentationTime: p.pts) { die("append failed: \(String(describing: writer?.error))") }
+        let times: [CMTime] = schedule == nil ? [p.pts]
+            : outTimes[p.srcIdx - startFrame].map { CMTimeAdd(winStartCM, CMTime(value: Int64(($0 * Double(outTS)).rounded()), timescale: outTS)) }
+        for t in times {
+            while !ad.assetWriterInput.isReadyForMoreMediaData { usleep(500) }
+            if !ad.append(p.pb, withPresentationTime: t) { die("append failed: \(String(describing: writer?.error))") }
+            nWritten += 1
+        }
     }
     nOut += 1
     reportProgress()
 }
 
+let winStartCM = CMTime(seconds: winStart, preferredTimescale: srcTS)
 let t0 = Date()
 guard reader.startReading() else { die("reader: \(String(describing: reader.error))") }
 // Default: the output keeps the SOURCE timeline (session starts at 0, so a window starting at frame N keeps its
 // absolute PTS via an initial empty edit). --zero-base starts the output timeline at the window's first frame.
 let zeroBase = args.contains("--zero-base")
-let sessionStart = zeroBase ? CMTime(seconds: winStart, preferredTimescale: srcTS) : CMTime.zero
-let sessionEnd = CMTime(seconds: winEnd + frameDur, preferredTimescale: srcTS)
+let sessionStart = zeroBase ? winStartCM : CMTime.zero
+let sessionEnd = schedule.map { CMTimeAdd(winStartCM, CMTime(value: Int64((Double($0.source.count) / $0.fps * Double(outTS)).rounded()), timescale: outTS)) }
+    ?? CMTime(seconds: winEnd + frameDur, preferredTimescale: srcTS)
 if let writer {
     guard writer.startWriting() else { die("writer: \(String(describing: writer.error))") }
     writer.startSession(atSourceTime: sessionStart)
@@ -659,6 +832,24 @@ if useFill {
                  nFillOut, nFillSrcUsed, nFillSrcMissing, fillRadius, ringPeak, nMissing))
 }
 if nOut == 0 { die("no frames rendered (plan PTS do not match the video?)") }
+if schedule != nil || doResize || lut != nil {
+    print("EXPORT size=\(finW)x\(finH) fps=\(String(format: "%.3f", outFps)) written=\(nWritten) slowmo=\(slowmo ? 1 : 0) lut=\(lut != nil ? 1 : 0)")
+}
+// DJI metadata tracks (after the writer has finished: they are appended to the finished file)
+if keepMeta && !noWrite {
+    if slowmo {
+        print("META skipped: slow motion changes the timeline, the djmd / dbgi samples would no longer match the frames")
+    } else if !zeroBase && winStart > 1e-6 {
+        print("META skipped: needs --zero-base (or a window starting at the first frame)")
+    } else {
+        do {
+            let what = try DJIMeta.append(source: inURL, out: outURL, t0: winStart - 0.5 * frameDur, t1: winEnd + 0.5 * frameDur)
+            print("META kept \(what)")
+        } catch {
+            print("META skipped: \(error)")
+        }
+    }
+}
 
 extension FourCharCode {
     var fourcc: String { String(bytes: [UInt8(self >> 24 & 255), UInt8(self >> 16 & 255), UInt8(self >> 8 & 255), UInt8(self & 255)], encoding: .ascii) ?? "?" }

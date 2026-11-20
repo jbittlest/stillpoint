@@ -375,4 +375,12 @@ enum Fmt {
     static func fps(_ f: Double) -> String {
         abs(f - f.rounded()) < 0.01 ? String(format: "%.0f fps", f) : String(format: "%.2f fps", f)
     }
+    /// "30", "29.97" (file names)
+    static func fpsShort(_ f: Double) -> String {
+        abs(f - f.rounded()) < 0.01 ? String(format: "%.0f", f) : String(format: "%.2f", f)
+    }
+    /// Bridge argument: "180" for whole numbers (the pre-options command line), else one decimal.
+    static func mbps(_ v: Double) -> String {
+        abs(v - v.rounded()) < 1e-9 ? String(format: "%.0f", v) : String(format: "%.1f", v)
+    }
 }

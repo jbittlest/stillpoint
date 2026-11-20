@@ -48,6 +48,8 @@ enum EngineConfig {
     static var python: URL { root.appendingPathComponent(".venv/bin/python") }
     static var shader: URL { root.appendingPathComponent("shaders/warp.metal") }
     static var sprender: URL { root.appendingPathComponent("app/renderer/.build/sprender") }
+    /// Post-processing kernels (LUT, resize) shared with sprender.
+    static var postShader: URL { root.appendingPathComponent("app/renderer/post.metal") }
 
     private static var env: [String: String] { ProcessInfo.processInfo.environment }
     private static var librarySupport: URL {
@@ -643,6 +645,9 @@ final class BridgeJob: @unchecked Sendable {
     var onEvent: ((Event) -> Void)?
     var onExit: ((Exit) -> Void)?
 
+    /// Extra environment for this run (export options for sprender: STILLPOINT_SPRENDER_ARGS).
+    var extraEnv: [String: String] = [:]
+
     init(_ args: [String]) { self.args = args }
 
     var isRunning: Bool { lock.lock(); defer { lock.unlock() }; return pid > 0 && !exited }
@@ -665,6 +670,8 @@ final class BridgeJob: @unchecked Sendable {
         env["PYTHONUNBUFFERED"] = "1"
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" + (env["PATH"].map { ":" + $0 } ?? "")
         env["STILLPOINT_WORK_DIR"] = EngineConfig.workDir.path      // temporaries stay off the iCloud-synced Desktop
+        env.removeValue(forKey: "STILLPOINT_SPRENDER_ARGS")           // only ever the job's own export options
+        for (k, v) in extraEnv { env[k] = v }
         return env
     }
 

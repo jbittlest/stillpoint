@@ -99,6 +99,7 @@ enum SelfTest {
             check(pb < 40, "frame \(n) 'before' view differs from stabilised (\(fmtdB(pb)) dB)")
         }
         if !args.contains("--no-v5") { v5(clip: clip, out: out, args: args, check: check) }
+        if let n = frames.first { exportOptions(clip: clip, plan: plan, planURL: planURL, frame: n, out: out, check: check) }
         // GPU cost per composed frame (reader path, 40 frames), export filter vs playback filter
         for (name, k) in [("lanczos3", Float(0)), ("catmull-rom", Float(1))] {
             var st = WarpSettings(); st.kernel = k
@@ -118,6 +119,86 @@ enum SelfTest {
         log(String(format: "RESULT selftest %@ worst PSNR %@ dB over frames %@", ok ? "PASS" : "FAIL", fmtdB(worst),
                    frames.map(String.init).joined(separator: ",")))
         return ok ? 0 : 1
+    }
+
+    // MARK: export options (LUT preview == export; resize / aspect)
+
+    /// A test grade (contrast + warm), written as a 17^3 .cube.
+    static func writeTestLUT(_ url: URL) {
+        let n = 17
+        var s = "TITLE \"selftest warm contrast\"\nLUT_3D_SIZE \(n)\n"
+        for b in 0..<n { for g in 0..<n { for r in 0..<n {
+            func c(_ x: Int, _ k: Double) -> Double { min(1, max(0, 0.5 + 1.3 * (Double(x) / Double(n - 1) - 0.5))) * k }
+            s += String(format: "%.6f %.6f %.6f\n", c(r, 1), c(g, 0.95), c(b, 0.8))
+        } } }
+        try? s.write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    static func exportOptions(clip: URL, plan: PlanFile, planURL: URL, frame n: Int, out: URL,
+                              check: (Bool, String) -> Void) {
+        let lutURL = out.appendingPathComponent("selftest_warm.cube")
+        writeTestLUT(lutURL)
+        // 1. LUT: the viewer's graded frame == sprender --lut, bit for bit (same pp_lut kernel, same inputs)
+        let dump = out.appendingPathComponent("sprender_lut")
+        try? FileManager.default.removeItem(at: dump)
+        guard let engine = try? WarpEngine.shared(), engine.psoLUT != nil,
+              let lut = try? PreviewLUT(url: lutURL, device: engine.device) else {
+            check(false, "post.metal pp_lut compiled and the test LUT loaded (\(EngineConfig.postShader.path))")
+            return
+        }
+        var st = WarpSettings(); st.mode = .after; st.lut = lut
+        var plain = WarpSettings(); plain.mode = .after
+        if let ref = runSprender(clip: clip, plan: planURL, frame: n, dumpDir: dump, outW: plan.outW, outH: plan.outH, extra: ["--lut", lutURL.path]),
+           let a = composite(clip: clip, plan: plan, time: plan.pts[n], settings: st, save: out.appendingPathComponent("composited_lut_\(n).png")),
+           let p0 = composite(clip: clip, plan: plan, time: plan.pts[n], settings: plain, save: nil) {
+            let (py, maxY, _) = psnr(ref.y, a.y)
+            let (pc, maxC, _) = psnr(ref.uv, a.uv)
+            let (pg, _, _) = psnr(p0.y, a.y)
+            check(py > 40 && pc > 40 && pg < 35, String(format: "LUT frame %d: viewer vs sprender --lut PSNR Y %@ dB, CbCr %@ dB (max |diff| %d / %d codes); graded vs ungraded %@ dB (the grade is applied)",
+                                                       n, fmtdB(py), fmtdB(pc), maxY, maxC, fmtdB(pg)))
+        } else {
+            check(false, "LUT frame \(n): sprender --lut dump and the graded viewer frame")
+        }
+        // 2. resize: sprender --out-size 1080p (2x down) vs a 2x2 box average of the full-size frame (> 35 dB:
+        //    same picture, same chroma siting; Lanczos vs box differ only in fine detail)
+        let full = runSprender(clip: clip, plan: planURL, frame: n, dumpDir: out.appendingPathComponent("sprender_full"), outW: plan.outW, outH: plan.outH)
+        if plan.outW == 3840, plan.outH == 2160, let full {
+            let small = runSprender(clip: clip, plan: planURL, frame: n, dumpDir: out.appendingPathComponent("sprender_1080"),
+                                    outW: 1920, outH: 1080, extra: ["--out-size", "1080p"])
+            let box = boxDown(full, 2, x0: 0, w: 1920, h: 1080)
+            if let small {
+                let (py, _, _) = psnr(box.y, small.y), (pc, _, _) = psnr(box.uv, small.uv)
+                check(py > 35 && pc > 35, String(format: "resize 3840x2160 -> 1920x1080 (pp_resize, Lanczos-3 x2) vs a 2x2 box average: PSNR Y %@ dB, CbCr %@ dB", fmtdB(py), fmtdB(pc)))
+            } else { check(false, "sprender --out-size 1080p dump") }
+            // 9:16 at 1080x1920 from the 1214x2160 centre crop: compare against the box-free crop (scale 1.124)
+            let vert = runSprender(clip: clip, plan: planURL, frame: n, dumpDir: out.appendingPathComponent("sprender_916"),
+                                   outW: 1214, outH: 2160, extra: ["--aspect", "9:16"])
+            if let vert, let g = ExportGeometry.output(planW: 3840, planH: 2160, size: "source", aspect: "9:16") {
+                let crop = boxDown(full, 1, x0: Int(g.cropX), w: g.cropW, h: g.cropH)
+                let (py, _, _) = psnr(crop.y, vert.y), (pc, _, _) = psnr(crop.uv, vert.uv)
+                check(g.outW == 1214 && g.outH == 2160 && py > 60 && pc > 60,
+                      String(format: "9:16 source size = the centre %dx%d crop at x=%.0f, unscaled: PSNR Y %@ dB, CbCr %@ dB vs the full frame's crop", g.cropW, g.cropH, g.cropX, fmtdB(py), fmtdB(pc)))
+            } else { check(false, "sprender --aspect 9:16 dump") }
+        } else {
+            log("INFO resize check needs a 3840x2160 plan (this one is \(plan.outW)x\(plan.outH))")
+        }
+    }
+
+    /// Integer box downscale (factor f) of a crop starting at x0 (luma px, even) of size w x h output pixels.
+    static func boxDown(_ p: Planes, _ f: Int, x0: Int, w: Int, h: Int) -> Planes {
+        var y = [UInt16](repeating: 0, count: w * h), uv = [UInt16](repeating: 0, count: w * h / 2)
+        for j in 0..<h { for i in 0..<w {
+            var s = 0
+            for dy in 0..<f { for dx in 0..<f { s += Int(p.y[(j * f + dy) * p.w + x0 + i * f + dx]) } }
+            y[j * w + i] = UInt16((s + f * f / 2) / (f * f))
+        } }
+        let cw = w / 2, ch = h / 2, pcw = p.w / 2
+        for j in 0..<ch { for i in 0..<cw { for k in 0..<2 {
+            var s = 0
+            for dy in 0..<f { for dx in 0..<f { s += Int(p.uv[2 * ((j * f + dy) * pcw + x0 / 2 + i * f + dx) + k]) } }
+            uv[2 * (j * cw + i) + k] = UInt16((s + f * f / 2) / (f * f))
+        } } }
+        return Planes(w: w, h: h, y: y, uv: uv)
     }
 
     // MARK: engine v5 plans (fill, mesh)
@@ -370,11 +451,11 @@ enum SelfTest {
     }
 
     /// sprender --no-write --dump-frames N: the warped planes exactly as they would be encoded.
-    static func runSprender(clip: URL, plan: URL, frame n: Int, dumpDir: URL, outW: Int, outH: Int) -> Planes? {
+    static func runSprender(clip: URL, plan: URL, frame n: Int, dumpDir: URL, outW: Int, outH: Int, extra: [String] = []) -> Planes? {
         let p = Process()
         p.executableURL = EngineConfig.sprender
         p.arguments = [clip.path, plan.path, "/dev/null", "--no-write", "--start-frame", "\(n)", "--frames", "1",
-                       "--dump-frames", "\(n)", "--dump-dir", dumpDir.path, "--kernel", "lanczos3", "--quiet"]
+                       "--dump-frames", "\(n)", "--dump-dir", dumpDir.path, "--kernel", "lanczos3", "--quiet"] + extra
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe

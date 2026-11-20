@@ -287,7 +287,7 @@ footer a{color:var(--ink2)}
       <p class="eyebrow">Results</p>
       <h2>The numbers, including the bad ones.</h2>
       <p class="lede">Five DJI O3 clips, each with a main window and a held-out window, measured the same way against the raw footage and Gyroflow 1.6.3 renders (Default smoothing, Dynamic zoom). Stillpoint uses its O3 defaults (engine v6, full-frame fill on); every window is rendered to ProRes so the scores repeat exactly. The values are residual image motion in pixels at 1080p. Lower is better.</p>
-      <p class="lede" style="font-size:clamp(15px,1.6vw,17px)"><b>About Gyroflow 1.7.0.</b> Gyroflow 1.7.0 (released 7 Nov 2026) added Optical correction, a vision-based correction of the gyro data, and Optimal path, a whole-clip smoother under a crop limit: the same kinds of idea as Stillpoint's vision check and path solver. Every Gyroflow number on this page is against 1.6.3. We haven't measured 1.7.0 yet, so these comparisons may not hold against it.</p>
+      <p class="lede" style="font-size:clamp(15px,1.6vw,17px)"><b>About Gyroflow 1.7.0.</b> Gyroflow 1.7.0 (released 7 Nov 2026) added Optical correction and Optimal path. The numbers above are against 1.6.3. In our head-to-head against 1.7.0 at matched crop, Stillpoint still beats its Optimal path alone on O3 (about 40% less shake), but <b>with Optical correction switched on, Gyroflow 1.7.0 is ahead on O3</b>; on Osmo Action 4 the two are roughly level. Details in the repo (work/gate/v7_gf17/h2h.md).</p>
     </div>
     <div class="seg reveal" role="group" aria-label="Metric">
       <button type="button" data-m="calm" aria-pressed="true">Micro-jitter</button>
@@ -319,7 +319,7 @@ footer a{color:var(--ink2)}
       <div class="box reveal"><h3>What isn't solved yet</h3><ul>
         <li>Our strict internal gate (ten criteria per window) passes on only 1 of 10 windows. The main failures are occasional single-frame jumps of 1–3 px that Gyroflow doesn't have (3 windows), and more jello than Gyroflow on 4 of 10 windows.</li>
         <li>Low flights past big near objects (0028, alongside a train) show parallax, which no rotation can fix. It's Stillpoint's worst clip: the vision check is blind there.</li>
-        <li>No comparison against Gyroflow 1.7.0 yet (see above).</li>
+        <li>Gyroflow 1.7.0 with Optical correction is ahead of us on O3 footage (see above).</li>
         <li>Osmo Action 4 timing at slow shutters (5–16 ms) isn't validated yet, and there's a small 2–3.5 Hz roll leak in the smoother.</li>
       </ul></div>
     </div>

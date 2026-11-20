@@ -1,7 +1,7 @@
 /**
  * DJI telemetry -> Telemetry, in the browser — TELEMETRY module.
  *
- * TypeScript port of engine/stillpoint/telemetry.py `_parse` (PARSER_VERSION 8). Same timing model, same numbers
+ * TypeScript port of engine/stillpoint/telemetry.py `_parse` (PARSER_VERSION 9). Same timing model, same numbers
  * (checked against the Python engine on the real clips by web/test/telemetry.test.ts: timestamps within 1 us,
  * quaternions within 1e-6, identical flags / lens / warnings):
  *
@@ -11,6 +11,8 @@
  *                       -exposure/2 into `offset`; OA4 beta = 0, or fitted when the exposure varies)
  *   picture of frame n  T_n - beta*(exposure_n - e_ref) + c_pic       (centre row, mid-exposure)
  *                       c_pic: O3/O4P 0; OA4 1 kHz oa4PictureOffset(e): +0.12 ms at <= 4.6 ms, -0.8 ms at 1/61 s
+ *   O4 Pro held samples  the "2 kHz" stream is 1 kHz written twice (bit-identical pairs): one sample per run, at the
+ *                       first copy's grid time + O4P_HOLD_SAMPLE_DELAY_S (0.17 ms, vision-measured on the desktop)
  *   OA4 per-frame attitude (16:9 / EIS on): cam_quat at T_n + 18 ms (4:3) or + 8.7 ms (16:9)
  *   camera clock -> video timeline: affine per segment, least squares PTS_n ~ alpha + s*T_n (never n/fps)
  *   axes: DJI body FRD -> camera (x right, y down, z fwd): q_cam = q_raw (x) (0.5, 0.5, 0.5, 0.5)
@@ -24,7 +26,7 @@ import { findTrack, mainVideoTrack, openMp4, presentationTimes, readRanges, read
 import { type ClipMeta, EIS_STATUS, frameTs, headerEisBaked, parseClipMeta, parseDbgiAc203, parseDjmd, pb,
          productFlags } from './dji';
 
-export const PARSER_VERSION = 8;
+export const PARSER_VERSION = 9;   // v9: O4 Pro held (duplicated) 2 kHz samples -> 1 kHz at the measured time
 
 // Reference values (research/footage_*.md): sanity checks of what the file says, and the lens fallback for modes that
 // store none (OA4 16:9 / EIS on). File values are never silently overridden.
@@ -40,6 +42,10 @@ export const OA4_SHORT_SHUTTER_MAX_S = 0.0046;
 export const OA4_LONG_SHUTTER_S = 1.0 / 61.0;
 export const OA4_CAM_QUAT_DELAY_S = 0.018;
 export const OA4_CAM_QUAT_DELAY_16X9_S = 0.0087;
+/** O4 Pro: delay of a de-duplicated (held) attitude sample after its first copy's grid time (telemetry.py v9). */
+export const O4P_HOLD_SAMPLE_DELAY_S = 0.00017;
+/** a stream is 'held' when >= this fraction of consecutive samples repeat exactly */
+export const O4P_HOLD_MIN_FRAC = 0.4;
 const DBGI_SPARSE_N = 8;
 const QUICK_CLOCK_CHECKS = 32;
 const Q_CAM2BODY: [number, number, number, number] = [0.5, 0.5, 0.5, 0.5];   // mat_to_quat([[0,0,1],[1,0,0],[0,1,0]])
@@ -447,10 +453,6 @@ export async function loadTelemetry(file: Blob, info: Mp4Info, onProgress?: (f: 
   if (!(isO3 || isOA4 || isO4P)) {
     warn.push(`unknown DJI product '${product}' (${proto}); generic DJI timing model (fitted beta, c_pic = 0)`);
   }
-  if (isO4P) {
-    warn.push('DJI O4 Pro: timing model assumed from the O3 (beta fitted = 0.5, picture at frame_ts); ' +
-              'axes/timing checked only by the WP-A smoke test');
-  }
   const camera = isO3 ? `DJI O3 (${product.replaceAll('DJI ', '')})` : isOA4 ? 'DJI Osmo Action 4' : isO4P ? 'DJI O4 Pro' : product;
   for (const [i, cm] of D.clips.slice(1)) {
     for (const key of ['fx', 'dist_k', 'readout_ns', 'imu_rate', 'eis_status'] as const) {
@@ -611,6 +613,11 @@ export async function loadTelemetry(file: Blob, info: Mp4Info, onProgress?: (f: 
     picture_offset_s: oa4Model ? median(cPic) : (isOA4 ? OA4_FRAME_CENTER_OFFSET_S : 0.0),
     picture_offset_model: oa4Model ? 'oa4_exposure_v8' : 'constant',
   };
+  if (isO4P) {
+    timing.o4p_hold_sample_delay_s = O4P_HOLD_SAMPLE_DELAY_S;
+    timing.o4p_note = 'vision-verified on 6 windows of 0003/0004: picture = T - e/2, readout top->bottom = metadata, ' +
+                      '1 kHz held attitude de-duplicated';
+  }
   extra.timing = timing;
   const frameT = new Float64Array(F);
   segs.forEach(([a, b], si) => {
@@ -647,11 +654,44 @@ export async function loadTelemetry(file: Blob, info: Mp4Info, onProgress?: (f: 
         if (!(Number.isFinite(nr) && Math.abs(nr - 1) < 0.05)) keep[j] = 0;
         if (keep[j]) nKeep++;
       }
-      const tp = new Float64Array(nKeep), qp = new Float64Array(4 * nKeep);
+      // held samples (O4 Pro: each 1 kHz sample written twice) -> one sample per run at its measured time
+      // (telemetry.py dedup_held_samples: runs of bit-identical consecutive KEPT raw samples)
+      const kept = new Int32Array(nKeep);
+      for (let j = 0, o = 0; j < nSeg; j++) if (keep[j]) kept[o++] = j;
+      const first = new Uint8Array(nKeep).fill(1);
+      let nSame = 0;
+      for (let i = 1; i < nKeep; i++) {
+        const p = 4 * (q0 + kept[i]), r = 4 * (q0 + kept[i - 1]);
+        if (quats[p] === quats[r] && quats[p + 1] === quats[r + 1] && quats[p + 2] === quats[r + 2] &&
+            quats[p + 3] === quats[r + 3]) { nSame++; first[i] = 0; }
+      }
+      const held = nKeep > 1 ? nSame / (nKeep - 1) : 0.0;
+      let delay = 0.0;
+      let holdInfo: Record<string, unknown> | null = null;
+      let nOut = nKeep;
+      if (held >= O4P_HOLD_MIN_FRAC) {
+        if (isO4P) delay = O4P_HOLD_SAMPLE_DELAY_S;
+        else {
+          delay = 0.5 * g.dt * (1.0 / Math.max(1.0 - held, 1e-3) - 1.0);      // run midpoint (unmeasured)
+          warn.push(`segment ${si}: ${pyFixed(held * 100, 0)}% of attitude samples repeat (held stream); ` +
+                    `de-duplicated at the run midpoint (+${pyFixed(delay * 1e3, 2)} ms, unverified)`);
+        }
+        nOut = nKeep - nSame;
+        const runs: Record<string, number> = {};
+        for (let i = 0; i < nKeep;) {
+          let e = i + 1;
+          while (e < nKeep && !first[e]) e++;
+          runs[e - i] = (runs[e - i] ?? 0) + 1;
+          i = e;
+        }
+        holdInfo = { held_frac: held, n_in: nKeep, n_out: nOut, run_lengths: runs, delay_s: delay };
+      } else first.fill(1);
+      const tp = new Float64Array(nOut), qp = new Float64Array(4 * nOut);
       let o = 0;
-      for (let j = 0; j < nSeg; j++) {
-        if (!keep[j]) continue;
-        tp[o] = toVideo(g.a + j * g.dt, si);
+      for (let i = 0; i < nKeep; i++) {
+        if (!first[i]) continue;
+        const j = kept[i];
+        tp[o] = toVideo(g.a + j * g.dt + delay, si);
         const p = 4 * (q0 + j);
         const nr = qnorm(quats, p);
         qp[4 * o] = quats[p] / nr; qp[4 * o + 1] = quats[p + 1] / nr;
@@ -659,7 +699,8 @@ export async function loadTelemetry(file: Blob, info: Mp4Info, onProgress?: (f: 
         o++;
       }
       const maxRes = nanmaxAbs(g.res);
-      gridDiag.push({ segment: si, a_s: g.a, dt_s: g.dt, resid_rms_s: nanstd(g.res), resid_max_s: maxRes, samples: nKeep });
+      gridDiag.push({ segment: si, a_s: g.a, dt_s: g.dt, resid_rms_s: nanstd(g.res), resid_max_s: maxRes, samples: nOut,
+                      held_frac: held, hold_dedup: holdInfo });
       if (maxRes > 0.45 / rateNom) {
         warn.push(`segment ${si}: IMU blocks do not tile a uniform grid (max resid ${pyFixed(maxRes * 1e6, 0)} us) -- ` +
                   'samples may be missing');

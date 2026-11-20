@@ -14,6 +14,8 @@ import { normalizeFps, SAME_RATE_TOL } from '../retime';
 import { CUSTOM_FPS, CUSTOM_W, doneAudioNote, evenClamp, exportTiming, fpsClamp, readNumberField, slowmoLabel, type TimingState } from './exportopts';
 import { detectCaps, verdict, type Caps } from './caps';
 import { aspectLabel, fmtBytes, fmtDuration, fmtEta, fmtFps, fmtRate, fmtShutter, fmtTime } from './format';
+import { fillDefaultFor, gyroHealthNotes, timingFact } from './health';
+import type { TimecalResult } from '../timecal';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -88,6 +90,9 @@ interface ClipState {
   decodeError?: string;
   /** engine notes about the file (e.g. incomplete copy) */
   engineNotes?: string[];
+  /** timing self-calibration: requested / its result */
+  timecalAsked?: boolean;
+  timecal?: TimecalResult;
 }
 
 /** test / debugging hook */
@@ -95,7 +100,7 @@ export interface DebugHook {
   view: string;
   caps?: Caps;
   gpu?: { webgpu: boolean; adapter: string; error?: string };
-  clip?: { name: string; frames: number; fps: number; telemetry?: TelemetrySummary; plan?: PlanSummary; encoder?: ClipState['encoder']; planMs?: number };
+  clip?: { name: string; frames: number; fps: number; telemetry?: TelemetrySummary; plan?: PlanSummary; encoder?: ClipState['encoder']; planMs?: number; timecal?: TimecalResult };
   planReady: boolean;
   exportState: 'idle' | 'running' | 'done' | 'error';
   progress?: RenderProgress;
@@ -132,7 +137,10 @@ export class App {
   private prefs: ExportPrefs = loadPrefs();
   private probeSeq = 0;
   private probeTimer = 0;
-  private params: StabParams = { smoothness: 1, footprint: 0.6, horizonLock: false };
+  private params: StabParams = { smoothness: 1, footprint: 0.6, horizonLock: false, fill: false };
+  /** the user set the full-frame fill switch (else it follows the camera default: on for the DJI O3, as the Mac app) */
+  private fillTouched = false;
+  private syncParams: (() => void) | null = null;
   private planTimer = 0;
   private seekBusy = false;
   private seekPending: number | null = null;
@@ -227,6 +235,10 @@ export class App {
       case 'telemetry':
         this.log('telemetry');
         c.tel = m.summary;
+        if (!this.fillTouched) {
+          ($('in-fill') as HTMLInputElement).checked = fillDefaultFor(m.summary.camera);
+          this.syncParams?.();
+        }
         this.debug.clip = { ...this.debug.clip!, telemetry: m.summary };
         this.renderBadge();
         this.renderFacts();
@@ -244,6 +256,14 @@ export class App {
         this.setPlanState(`≈${Math.round(m.summary.hfovDeg)}° wide${this.prefs.aspect !== 'source' ? ` · ${this.prefs.aspect}` : ''}`, false);
         this.renderExportOptions();
         this.probeEncoder(true);
+        break;
+      }
+      case 'timecal': {
+        c.timecal = m.result;
+        this.debug.clip = { ...this.debug.clip!, timecal: m.result };
+        this.log(`timecal ${m.result.status} applied=${m.result.applied} offset=${m.result.offsetMs?.toFixed(3) ?? '-'} ms`);
+        this.renderFacts();
+        if (m.result.applied) this.requestPlan(true);
         break;
       }
       case 'error':
@@ -339,6 +359,11 @@ export class App {
         c.appliedPlanId = Math.max(c.appliedPlanId, m.id);
         if (m.id === c.planId) { this.debug.planReady = true; this.status(null); $('viewer').classList.remove('no-split'); }
         this.renderExportOptions();
+        // once the first path is on screen: check the clip's picture <-> gyro timing in the background (?sp_timecal=off)
+        if (!c.timecalAsked && c.tel && !c.tel.eisBaked && c.tel.hasHighrate && new URLSearchParams(location.search).get('sp_timecal') !== 'off') {
+          c.timecalAsked = true;
+          this.postAnalysis({ type: 'timecal', gen: this.gen });
+        }
         break;
       }
       case 'encoder': {
@@ -556,9 +581,10 @@ export class App {
 
     // stabilization controls
     const smooth = $('in-smooth') as HTMLInputElement, fov = $('in-fov') as HTMLInputElement, hz = $('in-horizon') as HTMLInputElement;
+    const fillEl = $('in-fill') as HTMLInputElement;
     const fill = (el: HTMLInputElement) => el.style.setProperty('--fill', `${((+el.value - +el.min) / (+el.max - +el.min)) * 100}%`);
     const sync = () => {
-      this.params = { smoothness: +smooth.value, footprint: +fov.value, horizonLock: hz.checked };
+      this.params = { smoothness: +smooth.value, footprint: +fov.value, horizonLock: hz.checked, fill: fillEl.checked };
       $('out-smooth').textContent = (+smooth.value).toFixed(2);
       $('out-fov').textContent = `${Math.round(+fov.value * 100)}% of sensor`;
       fill(smooth); fill(fov);
@@ -566,6 +592,8 @@ export class App {
     sync();
     for (const el of [smooth, fov]) el.addEventListener('input', () => { sync(); this.requestPlan(); });
     hz.addEventListener('change', () => { sync(); this.requestPlan(true); });
+    fillEl.addEventListener('change', () => { this.fillTouched = true; sync(); this.requestPlan(true); });
+    this.syncParams = sync;
 
     this.bindExportOptions();
 
@@ -780,6 +808,8 @@ export class App {
       if (t.medianExposureS > 0) rows.push(['Shutter', fmtShutter(t.medianExposureS)]);
       if (t.readoutS > 0) rows.push(['Readout', `${(t.readoutS * 1000).toFixed(1)} ms`]);
       rows.push(['Lens', t.lensModel === 'kb4' ? 'Fisheye (KB4)' : 'Rectilinear']);
+      const tf = timingFact(c.timecal, !!c.timecalAsked);
+      if (tf) rows.push(['Timing', tf]);
     }
     $('facts').innerHTML = rows.map(([k, val]) => `<dt>${esc(k)}</dt><dd title="${esc(val)}">${esc(val)}</dd>`).join('');
 
@@ -790,12 +820,13 @@ export class App {
     if (c.telError) w.push(`<li class="is-bad">This file has no gyro data Stillpoint can use. It may be an edited or already-stabilized copy, or not from a DJI O3, O4 Pro or Osmo Action 4. Open the original MP4 from the camera’s card (recorded with EIS off).</li>`);
     if (t?.eisBaked) w.push('<li class="is-bad">This clip was recorded with in-camera stabilization (RockSteady / HorizonSteady) on. Its gyro no longer matches the picture, so it can’t be stabilized. Record with EIS off.</li>');
     else if (t && !t.hasHighrate && t.imuRate > 0) w.push('<li>Only per-frame attitude is stored in this clip (no high-rate gyro), so fast vibration and rolling-shutter jello can’t be fully removed. For the best result record 4:3 with EIS off.</li>');
+    if (t && !t.eisBaked) for (const n of gyroHealthNotes(t.warnings)) w.push(`<li${n.level === 'warn' ? '' : ' class="is-info"'}>${esc(n.text)}</li>`);
     // engine diagnostics are informational: they live in the collapsible clip details, not the top of the panel
     const diag = [...(t?.warnings ?? []), ...(c.telError ? [`Telemetry: ${c.telError}`] : [])];
     $('clip-notes').innerHTML = diag.map(x => `<li>${esc(x)}</li>`).join('');
     $('clip-notes').hidden = !diag.length;
     const noStab = !!c.telError || !!t?.eisBaked;
-    for (const id of ['in-smooth', 'in-fov', 'in-horizon']) ($(id) as HTMLInputElement).disabled = noStab || this.exporting;
+    for (const id of ['in-smooth', 'in-fov', 'in-horizon', 'in-fill']) ($(id) as HTMLInputElement).disabled = noStab || this.exporting;
     $('warnings').innerHTML = w.join('');
     $('card-notes').hidden = w.length === 0;
     $('clip-summary').textContent = t ? t.camera : '';
@@ -1125,7 +1156,7 @@ export class App {
   }
 
   private lockControls(lock: boolean) {
-    for (const id of ['in-smooth', 'in-fov', 'in-horizon', 'btn-play', 'sel-fps', 'in-custom-w', 'in-custom-fps', 'in-blur']) ($(id) as HTMLInputElement).disabled = lock;
+    for (const id of ['in-smooth', 'in-fov', 'in-horizon', 'in-fill', 'btn-play', 'sel-fps', 'in-custom-w', 'in-custom-fps', 'in-blur']) ($(id) as HTMLInputElement).disabled = lock;
     if (!lock && (this.clip?.decodeError || !this.clip?.frames)) ($('btn-play') as HTMLButtonElement).disabled = true;
     for (const b of Array.from(document.querySelectorAll<HTMLButtonElement>('#card-export .seg button'))) b.disabled = lock;
     if (!lock) this.renderExportOptions();

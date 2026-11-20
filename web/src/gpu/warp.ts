@@ -50,6 +50,7 @@
  * Frame k of the plan: the caller picks the plan record for the decoded frame (plan.framePts[k] ~ frame.timestamp).
  */
 import type { Plan } from '../types';
+import { compositeRowsInto } from '../fill';
 import WGSL from './warp.wgsl?raw';
 
 export type WarpKernel = 'lanczos3' | 'catmullrom' | 'bilinear';
@@ -75,6 +76,26 @@ export interface WarperOptions {
    *  downscale whenever planMinification(plan) > 1), 'off' (always single-pass; aliases when minifying), or a
    *  supersampling factor to force (<= 1 = single-pass) */
   antialias?: 'auto' | 'off' | number;
+  /** full-frame border fill (src/fill.ts): frames are first converted into a ring of f16 SLOTS (ingest(); warp()
+   *  ingests by itself when record k has no slot yet), and the warp pulls the pixels the plan leaves the source with
+   *  from the fill sources in plan.fill (neighbouring records that must have been ingested before), with the soft
+   *  edge extension where nothing saw them (never black). Without plan.fill: edge extension only. GPU memory: 3 B per
+   *  source pixel per slot (~25 MB at 3840x2160), slots = fillSlots (default 2 x plan.fill.maxOffset + 2). */
+  fill?: boolean;
+  fillSlots?: number;
+}
+
+/** What the fill renderer did (Warper.fillStats). */
+export interface FillRenderStats {
+  /** frames rendered through the fill kernel / frames with >= 1 neighbour source bound */
+  frames: number;
+  framesWithSources: number;
+  /** sources bound in total, and sources the table wanted but whose frame was not ingested (outside the range) */
+  sources: number;
+  missingSources: number;
+  /** slots allocated (peak ring size) and frames ingested */
+  slots: number;
+  ingested: number;
 }
 
 /** How the Warper renders its output: single-pass warp, or supersampled warp (iW x iH) + Lanczos-3 downscale. */
@@ -233,6 +254,7 @@ interface Pipes {
   calib: GPUComputePipeline; reduce: GPUComputePipeline; convert: GPUComputePipeline;
   warp: GPUComputePipeline; coord: GPUComputePipeline;
   warpSS: GPUComputePipeline; downH: GPUComputePipeline; downV: GPUComputePipeline;
+  module: GPUShaderModule; constants: Record<string, number>; outFormat: 'rgba8unorm' | 'bgra8unorm';
 }
 const pipeCache = new WeakMap<GPUDevice, Map<string, Promise<Pipes>>>();
 
@@ -299,8 +321,69 @@ async function buildPipes(device: GPUDevice, constants: Record<string, number>, 
   const [calib, reduce, convert, warp, coord, warpSS, downH, downV] = await Promise.all([
     comp(lc, 'calib_blocks'), comp(lc, 'calib_reduce'), comp(lc, 'convert'), comp(lw, 'warp'), comp(lw, 'coord_map'),
     comp(L(bglSS), 'warp_ss'), comp(L(bglDH), 'down_h'), comp(L(bglDV), 'down_v')]);
-  return { bglConvert, bglWarp, bglSS, bglDH, bglDV, calib, reduce, convert, warp, coord, warpSS, downH, downV };
+  return { bglConvert, bglWarp, bglSS, bglDH, bglDV, calib, reduce, convert, warp, coord, warpSS, downH, downV,
+    module, constants, outFormat };
 }
+
+/** Fill pipelines (built on first use of a fill Warper): warp_fill / warp_ss_fill + the slot-packing render passes. */
+interface FillPipes {
+  bglFill: GPUBindGroupLayout; bglFillSS: GPUBindGroupLayout; bglPack: GPUBindGroupLayout;
+  warpFill: GPUComputePipeline; warpSSFill: GPUComputePipeline; packY: GPURenderPipeline; packC: GPURenderPipeline;
+}
+const fillPipeCache = new WeakMap<Pipes, Promise<FillPipes>>();
+export const FILL_Y_FORMAT: GPUTextureFormat = 'r16float';
+export const FILL_C_FORMAT: GPUTextureFormat = 'rg16float';
+
+function fillPipesFor(device: GPUDevice, pp: Pipes): Promise<FillPipes> {
+  let pr = fillPipeCache.get(pp);
+  if (pr) return pr;
+  pr = (async () => {
+    const C = GPUShaderStage.COMPUTE;
+    const uf = { sampleType: 'unfilterable-float' } as const;
+    const slotTex: GPUBindGroupLayoutEntry[] = [];
+    for (let b = 25; b <= 34; b++) slotTex.push({ binding: b, visibility: C, texture: uf });
+    const common: GPUBindGroupLayoutEntry[] = [
+      { binding: 0, visibility: C, buffer: { type: 'uniform' } },
+      { binding: 7, visibility: C, buffer: { type: 'read-only-storage' } },
+      { binding: 14, visibility: C, sampler: { type: 'non-filtering' } },
+      { binding: 24, visibility: C, buffer: { type: 'uniform' } },
+      { binding: 35, visibility: C, buffer: { type: 'read-only-storage' } },
+      ...slotTex,
+    ];
+    const bglFill = device.createBindGroupLayout({ label: 'sp.bgl.warp_fill', entries: [...common,
+      { binding: 11, visibility: C, buffer: { type: 'storage' } },
+      { binding: 13, visibility: C, storageTexture: { access: 'write-only', format: pp.outFormat } },
+    ] });
+    const bglFillSS = device.createBindGroupLayout({ label: 'sp.bgl.warp_ss_fill', entries: [...common,
+      { binding: 21, visibility: C, storageTexture: { access: 'write-only', format: 'r32float' } },
+      { binding: 22, visibility: C, storageTexture: { access: 'write-only', format: 'rg32float' } },
+    ] });
+    const F = GPUShaderStage.FRAGMENT;
+    const bglPack = device.createBindGroupLayout({ label: 'sp.bgl.pack', entries: [
+      { binding: 8, visibility: F, texture: uf }, { binding: 9, visibility: F, texture: uf }] });
+    const L = (b: GPUBindGroupLayout) => device.createPipelineLayout({ bindGroupLayouts: [b] });
+    const comp = (layout: GPUPipelineLayout, entryPoint: string) => device.createComputePipelineAsync({
+      label: 'sp.' + entryPoint, layout, compute: { module: pp.module, entryPoint, constants: pp.constants } });
+    const pack = (entryPoint: string, format: GPUTextureFormat) => device.createRenderPipelineAsync({
+      label: 'sp.' + entryPoint, layout: L(bglPack), primitive: { topology: 'triangle-list' },
+      vertex: { module: pp.module, entryPoint: 'pack_vs', constants: {} },
+      fragment: { module: pp.module, entryPoint, targets: [{ format }], constants: {} } });
+    const [warpFill, warpSSFill, packY, packC] = await Promise.all([comp(L(bglFill), 'warp_fill'),
+      comp(L(bglFillSS), 'warp_ss_fill'), pack('pack_y', FILL_Y_FORMAT), pack('pack_c', FILL_C_FORMAT)]);
+    return { bglFill, bglFillSS, bglPack, warpFill, warpSSFill, packY, packC };
+  })();
+  fillPipeCache.set(pp, pr);
+  pr.catch(() => fillPipeCache.delete(pp));
+  return pr;
+}
+
+interface FillSlot { rec: number; Y: GPUTexture; C: GPUTexture; Yv: GPUTextureView; Cv: GPUTextureView }
+interface FillState {
+  pipes: FillPipes; slots: Map<number, FillSlot>; pool: FillSlot[]; cap: number; allocated: number;
+  fp: GPUBuffer; fm: GPUBuffer; fpData: ArrayBuffer; fmData: Float32Array; bgPack: GPUBindGroup;
+  stats: FillRenderStats;
+}
+const FILL_FP_BYTES = 48;
 
 function pipesFor(device: GPUDevice, constants: Record<string, number>, outFormat: 'rgba8unorm' | 'bgra8unorm'): Promise<Pipes> {
   let m = pipeCache.get(device);
@@ -389,9 +472,11 @@ export class Warper {
   private readonly antialias: WarperOptions['antialias'];
   private scalingInfo: WarpScaling;
   private ss: SSState | null = null;              // supersampled-path textures (lazy, sized by scalingInfo)
+  private fill: FillState | null = null;          // full-frame fill ring (WarperOptions.fill)
 
   private constructor(device: GPUDevice, plan: Plan, opts: WarperOptions, pipes: Pipes, canvas: OffscreenCanvas,
-                      ctx: GPUCanvasContext, directCanvas: boolean, outFormat: 'rgba8unorm' | 'bgra8unorm') {
+                      ctx: GPUCanvasContext, directCanvas: boolean, outFormat: 'rgba8unorm' | 'bgra8unorm',
+                      fillPipes: FillPipes | null) {
     this.device = device;
     this.plan = plan;
     this.kernel = opts.kernel;
@@ -426,6 +511,84 @@ export class Warper {
       this.qbuf = device.createBuffer({ size: 32, usage: U.QUERY_RESOLVE | U.COPY_SRC });
     }
     this.resetColor();
+    if (fillPipes) {
+      const fp = device.createBuffer({ label: 'sp.fill.params', size: FILL_FP_BYTES, usage: U.UNIFORM | U.COPY_DST });
+      const fm = device.createBuffer({ label: 'sp.fill.rows', size: 4 * plan.nRows * 9 * 4, usage: U.STORAGE | U.COPY_DST });
+      const bgPack = device.createBindGroup({ layout: fillPipes.bglPack, entries: [
+        { binding: 8, resource: this.views.Y }, { binding: 9, resource: this.views.CH }] });
+      this.fill = { pipes: fillPipes, slots: new Map(), pool: [], cap: 2, allocated: 0, fp, fm,
+        fpData: new ArrayBuffer(FILL_FP_BYTES), fmData: new Float32Array(4 * plan.nRows * 9), bgPack,
+        stats: { frames: 0, framesWithSources: 0, sources: 0, missingSources: 0, slots: 0, ingested: 0 } };
+      this.fillSlotsOpt = opts.fillSlots;
+      this.setFillCapacity();
+    }
+  }
+  private fillSlotsOpt: number | undefined;
+
+  private setFillCapacity() {
+    if (!this.fill) return;
+    const d = this.plan.fill?.maxOffset ?? 0;
+    this.fill.cap = Math.max(2, this.fillSlotsOpt ?? 2 * d + 2);
+  }
+
+  /** Full-frame fill on (WarperOptions.fill). */
+  get fillActive(): boolean { return !!this.fill; }
+  /** Records the fill sources may lie ahead of the record being warped (the caller's look-ahead before warp()). */
+  get fillLookahead(): number { return this.fill ? (this.plan.fill?.maxOffset ?? 0) : 0; }
+  get fillStats(): FillRenderStats | null { return this.fill ? { ...this.fill.stats } : null; }
+
+  /** Fill: convert decoded frame `frame` (plan record k) into a ring slot. The frame may be closed right after.
+   *  When the ring is full the slot of the lowest record is reused. */
+  ingest(frame: VideoFrame, k: number): void {
+    const F = this.fill;
+    if (!F) throw new Error('ingest: Warper was created without fill');
+    if (this.destroyed) throw new Error('Warper destroyed');
+    const p = this.plan;
+    if (frame.displayWidth !== p.srcW || frame.displayHeight !== p.srcH)
+      throw new Error(`frame ${frame.displayWidth}x${frame.displayHeight} != plan source ${p.srcW}x${p.srcH}`);
+    let slot = F.slots.get(k);
+    if (!slot) {
+      slot = F.pool.pop();
+      if (!slot && F.allocated >= F.cap) {
+        let lo = Infinity;
+        for (const r of F.slots.keys()) if (r < lo) lo = r;
+        slot = F.slots.get(lo)!;
+        F.slots.delete(lo);
+      }
+      if (!slot) {
+        const T = GPUTextureUsage;
+        const Y = this.device.createTexture({ label: 'sp.fill.slotY', size: [p.srcW, p.srcH], format: FILL_Y_FORMAT,
+          usage: T.TEXTURE_BINDING | T.RENDER_ATTACHMENT });
+        const C = this.device.createTexture({ label: 'sp.fill.slotC', size: [Math.ceil(p.srcW / 2), Math.ceil(p.srcH / 2)],
+          format: FILL_C_FORMAT, usage: T.TEXTURE_BINDING | T.RENDER_ATTACHMENT });
+        slot = { rec: k, Y, C, Yv: Y.createView(), Cv: C.createView() };
+        F.allocated++;
+        F.stats.slots = F.allocated;
+      }
+      slot.rec = k;
+      F.slots.set(k, slot);
+    }
+    const enc = this.device.createCommandEncoder({ label: 'sp.fill.ingest' });
+    this.encodeConvert(enc, frame, k);
+    this.inter.last = null;
+    const pk = (view: GPUTextureView, pipe: GPURenderPipeline) => {
+      const rp = enc.beginRenderPass({ colorAttachments: [{ view, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] }] });
+      rp.setPipeline(pipe); rp.setBindGroup(0, F.bgPack); rp.draw(3); rp.end();
+    };
+    pk(slot.Yv, F.pipes.packY);
+    pk(slot.Cv, F.pipes.packC);
+    this.device.queue.submit([enc.finish()]);
+    F.stats.ingested++;
+  }
+
+  /** Fill: is record k in the ring? */
+  hasSlot(k: number): boolean { return !!this.fill?.slots.has(k); }
+
+  /** Fill: return the slots of records < k to the pool (records the caller will not warp or use as sources again). */
+  releaseBelow(k: number): void {
+    const F = this.fill;
+    if (!F) return;
+    for (const [r, sl] of [...F.slots]) if (r < k) { F.slots.delete(r); F.pool.push(sl); }
   }
 
   /** debug (opts.profile): GPU ms of the last frame's convert (+calibration) and warp passes */
@@ -455,7 +618,8 @@ export class Warper {
     if (!ctx) throw new Error('WebGPU canvas context unavailable');
     // Prefer writing the warp straight into the canvas texture (storage usage on the canvas).
     const direct = await configureCanvas(device, ctx, outFormat, opts.canvasPath ?? 'auto');
-    return new Warper(device, plan, opts, pipes, canvas, ctx, direct, outFormat);
+    const fillPipes = opts.fill ? await fillPipesFor(device, pipes) : null;
+    return new Warper(device, plan, opts, pipes, canvas, ctx, direct, outFormat, fillPipes);
   }
 
   /** Output size (== plan.outW x plan.outH). */
@@ -475,6 +639,7 @@ export class Warper {
     this.plan = plan;
     this.scalingInfo = warpScaling(plan, this.antialias, this.device.limits.maxTextureDimension2D);
     if (this.scalingInfo.mode === 'direct') this.destroySS();
+    this.setFillCapacity();
   }
 
   /** Forget the accumulated colour-transfer evidence of every colour class (e.g. a different decoder / clip). */
@@ -591,6 +756,11 @@ export class Warper {
     this.qset?.destroy();
     for (const t of [this.outTex, this.dummyOut]) t?.destroy();
     this.destroySS();
+    if (this.fill) {
+      for (const sl of [...this.fill.slots.values(), ...this.fill.pool]) { sl.Y.destroy(); sl.C.destroy(); }
+      this.fill.slots.clear(); this.fill.pool.length = 0;
+      this.fill.fp.destroy(); this.fill.fm.destroy();
+    }
     releaseInter(this.device, this.inter);
     this.outTex = null;
     try { this.ctx.unconfigure(); } catch { /* already gone */ }
@@ -725,6 +895,7 @@ export class Warper {
   private encodeFrame(frame: VideoFrame, k: number, lumaOut: GPUBuffer | null, into: GPUTexture | null = null,
                       ov?: { rows: Float32Array; outFx: number }) {
     if (this.destroyed) throw new Error('Warper destroyed');
+    if (this.fill) { this.encodeFill(frame, k, lumaOut, into, ov); return; }
     const p = this.plan;
     if (frame.displayWidth !== p.srcW || frame.displayHeight !== p.srcH)
       throw new Error(`frame ${frame.displayWidth}x${frame.displayHeight} != plan source ${p.srcW}x${p.srcH}`);
@@ -803,6 +974,127 @@ export class Warper {
     }
     wp.end();
     if (this.qset) enc.resolveQuerySet(this.qset, 0, 4, this.qbuf!, 0);
+    if (canvasTex && target !== canvasTex) enc.copyTextureToTexture({ texture: target }, { texture: canvasTex }, [p.outW, p.outH]);
+    this.device.queue.submit([enc.finish()]);
+  }
+
+  /** Fill: colour class + calibration + conversion of `frame` into the shared float intermediates (no warp). */
+  private encodeConvert(enc: GPUCommandEncoder, frame: VideoFrame, k: number) {
+    const p = this.plan;
+    const cs = frame.colorSpace;
+    this.matrix = cs?.matrix ?? 'bt709';
+    const tr = (cs?.transfer ?? '') as string;
+    if (tr === 'pq' || tr === 'hlg') this.warnings.add(`HDR transfer '${tr}' is tone-mapped by the browser; colours are not preserved`);
+    this.cls = this.colorClass(colorClassOf(frame), cs?.transfer ?? null);
+    this.frames++; this.cls.frames++;
+    this.writeParams(k, { dstW: p.outW, dstH: p.outH, outSx: 1, outSy: 1, dbg: 0 });
+    const P = this.pipes;
+    const cbg = this.device.createBindGroup({ layout: P.bglConvert, entries: [
+      { binding: 0, resource: { buffer: this.params } },
+      { binding: 1, resource: this.device.importExternalTexture({ source: frame, colorSpace: 'srgb' }) },
+      { binding: 2, resource: { buffer: this.cls.buf } },
+      { binding: 3, resource: { buffer: this.partials } },
+      { binding: 4, resource: this.views.Y },
+      { binding: 5, resource: this.views.CH },
+      { binding: 6, resource: this.views.CF },
+    ] });
+    const cp = enc.beginComputePass({ label: 'sp.convert' });
+    cp.setBindGroup(0, cbg);
+    cp.setPipeline(P.calib); cp.dispatchWorkgroups(CALIB_X, CALIB_Y);
+    cp.setPipeline(P.reduce); cp.dispatchWorkgroups(1);
+    cp.setPipeline(P.convert);
+    cp.dispatchWorkgroups(Math.ceil(Math.ceil(p.srcW / 2) / 8), Math.ceil(Math.ceil(p.srcH / 2) / 8));
+    cp.end();
+  }
+
+  /** Fill: warp record k from its ring slot + the slots of its fill sources (warp_fill / warp_ss_fill). */
+  private encodeFill(frame: VideoFrame, k: number, lumaOut: GPUBuffer | null, into: GPUTexture | null,
+                     ov?: { rows: Float32Array; outFx: number }) {
+    const F = this.fill!;
+    // sub-frame re-warps (synthetic shutter taps, explicit rows / focal): the record's own frame + the soft edge
+    // extension only (the fill sources' G belong to the record's own virtual orientation)
+    if (!F.slots.has(k)) this.ingest(frame, k);
+    const p = this.plan, tab = p.fill, nr = p.nRows;
+    const slot0 = F.slots.get(k)!;
+    const srcs: FillSlot[] = [];
+    const w = [0, 0, 0, 0];
+    if (tab && !ov) {
+      const ns = Math.min(tab.nSrc[k] ?? 0, 4);
+      for (let i = 0; i < ns; i++) {
+        const j = tab.src[4 * k + i];
+        const sl = j >= 0 ? F.slots.get(j) : undefined;
+        if (!sl) { F.stats.missingSources++; continue; }
+        compositeRowsInto(p.rowMats, nr, j, tab.G, 36 * k + 9 * i, F.fmData, srcs.length * nr * 9);
+        w[srcs.length] = tab.weight[4 * k + i];
+        srcs.push(sl);
+      }
+    }
+    const n = srcs.length;
+    F.stats.frames++;
+    if (n) { F.stats.framesWithSources++; F.stats.sources += n; }
+    const fu = new Uint32Array(F.fpData), ff = new Float32Array(F.fpData);
+    fu[0] = n;
+    ff[1] = tab?.featherMainPx ?? 0.008 * p.srcW; ff[2] = tab?.featherNbPx ?? 0.006 * p.srcW;
+    ff[3] = tab?.sigma ?? 0.05; ff[4] = tab?.fallbackWeight ?? 0.002; ff[5] = tab?.fallbackBlur ?? 0.35;
+    ff[6] = 0; ff[7] = 0; ff[8] = w[0]; ff[9] = w[1]; ff[10] = w[2]; ff[11] = w[3];
+    this.device.queue.writeBuffer(F.fp, 0, F.fpData);
+    if (n) this.device.queue.writeBuffer(F.fm, 0, F.fmData as Float32Array<ArrayBuffer>, 0, n * nr * 9);
+    const sc = this.scalingInfo;
+    const ss = sc.mode === 'supersample' ? this.ssState() : null;
+    if (ss) this.writeParams(k, { dstW: ss.iW, dstH: ss.iH, outSx: sc.sx, outSy: sc.sy, dbg: lumaOut ? 1 : 0, nTaps: ss.nTaps, outFx: ov?.outFx });
+    else this.writeParams(k, { dstW: p.outW, dstH: p.outH, outSx: 1, outSy: 1, dbg: lumaOut ? 1 : 0, outFx: ov?.outFx });
+    this.writeRows(k, ov?.rows);
+    let target: GPUTexture;
+    let canvasTex: GPUTexture | null = null;
+    if (lumaOut) target = this.dummyOut;
+    else if (into) target = into;
+    else if (this.directCanvas) target = canvasTex = this.ctx.getCurrentTexture();
+    else {
+      canvasTex = this.ctx.getCurrentTexture();
+      if (!this.outTex) this.outTex = this.device.createTexture({ label: 'sp.out', size: [p.outW, p.outH], format: this.outFormat,
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC });
+      target = this.outTex;
+    }
+    const entries: GPUBindGroupEntry[] = [
+      { binding: 0, resource: { buffer: this.params } },
+      { binding: 7, resource: { buffer: this.rows } },
+      { binding: 14, resource: this.sampler },
+      { binding: 24, resource: { buffer: F.fp } },
+      { binding: 35, resource: { buffer: F.fm } },
+    ];
+    for (let i = 0; i < 5; i++) {
+      const sl = i === 0 ? slot0 : (srcs[i - 1] ?? slot0);
+      entries.push({ binding: 25 + i, resource: sl.Yv }, { binding: 30 + i, resource: sl.Cv });
+    }
+    const FP = F.pipes, P = this.pipes;
+    const enc = this.device.createCommandEncoder({ label: 'sp.fill.frame' });
+    const wp = enc.beginComputePass({ label: 'sp.warp_fill' });
+    if (!ss) {
+      entries.push({ binding: 11, resource: { buffer: lumaOut ?? this.dummyBuf } }, { binding: 13, resource: target.createView() });
+      wp.setBindGroup(0, this.device.createBindGroup({ layout: FP.bglFill, entries }));
+      wp.setPipeline(FP.warpFill);
+      wp.dispatchWorkgroups(Math.ceil(p.outW / 16), Math.ceil(p.outH / 16));
+    } else {
+      entries.push({ binding: 21, resource: ss.Yv }, { binding: 22, resource: ss.Cv });
+      wp.setBindGroup(0, this.device.createBindGroup({ layout: FP.bglFillSS, entries }));
+      wp.setPipeline(FP.warpSSFill);
+      wp.dispatchWorkgroups(Math.ceil(ss.iW / 16), Math.ceil(ss.iH / 16));
+      const bgV = this.device.createBindGroup({ layout: P.bglDV, entries: [
+        { binding: 0, resource: { buffer: this.params } },
+        { binding: 23, resource: { buffer: ss.table } },
+        { binding: 11, resource: { buffer: lumaOut ?? this.dummyBuf } },
+        { binding: 13, resource: target.createView() },
+        { binding: 19, resource: ss.hYv },
+        { binding: 20, resource: ss.hCv },
+      ] });
+      wp.setBindGroup(0, ss.bgH);
+      wp.setPipeline(P.downH);
+      wp.dispatchWorkgroups(Math.ceil(p.outW / 8), Math.ceil(ss.iH / 8));
+      wp.setBindGroup(0, bgV);
+      wp.setPipeline(P.downV);
+      wp.dispatchWorkgroups(Math.ceil(p.outW / 16), Math.ceil(p.outH / 16));
+    }
+    wp.end();
     if (canvasTex && target !== canvasTex) enc.copyTextureToTexture({ texture: target }, { texture: canvasTex }, [p.outW, p.outH]);
     this.device.queue.submit([enc.finish()]);
   }

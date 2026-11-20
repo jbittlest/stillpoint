@@ -135,7 +135,7 @@ async function previewWarper(): Promise<Warper | null> {
   try {
     const scaled: Plan = rescalePlan(plan, outW, outH);
     // single-pass (no supersampled downscale): real-time preview, the canvas scales it for display anyway
-    const w = await Warper.create(device, scaled, { kernel: 'catmullrom', antialias: 'off' });
+    const w = await Warper.create(device, scaled, { kernel: 'catmullrom', antialias: 'off', fill: !!scaled.fill, fillSlots: 2 });
     pvWarper?.destroy();
     pvWarper = w; pvKey = key;
     return w;
@@ -284,7 +284,9 @@ async function open(m: Extract<EngineIn, { type: 'open' }>) {
 
 async function applyPlan(p: Plan, id: number) {
   if (!device) return;
-  const w = await Warper.create(device, p, { kernel: 'lanczos3' });
+  // full-frame fill plans: scrub / playback show the record's own frame + the soft edge extension where the path
+  // leaves it (the export pulls those pixels from neighbouring frames)
+  const w = await Warper.create(device, p, { kernel: 'lanczos3', fill: !!p.fill, fillSlots: 2 });
   // swap only if nothing newer arrived meanwhile
   if (id < warperPlanId) { w.destroy(); return; }
   const old = warper;
@@ -446,8 +448,9 @@ async function runExport(s: ExportSettings) {
       try { expPlan = rescalePlan(base, geo.outW, geo.outH); } catch {
         throw new Error('The camera path is still being re-planned for this aspect ratio — try again in a moment.');
       }
-      own = expWarper = await Warper.create(dev, expPlan, { kernel: 'lanczos3' });
     }
+    // full-frame fill: the export gets its own Warper with the whole slot ring (2 x fill look-ahead + 2 frames)
+    if (expPlan !== base || expPlan.fill) own = expWarper = await Warper.create(dev, expPlan, { kernel: 'lanczos3', fill: !!expPlan.fill });
     const first = Math.max(0, s.first), last = Math.min(index.n - 1, s.last);
     const identity = o.fps === 'source';
     const schedule = buildSchedule(index.pts.subarray(first, last + 1), {

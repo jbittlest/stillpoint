@@ -23,6 +23,8 @@ import type { AspectChoice, Lens, OutputGeometry, Plan, SizeChoice, Telemetry } 
 import { fxForFootprint, hfovToFx, identityFootprint, project } from './lens';
 import { OrientationSeries, qconjMulInto, qmulInto, qnormalizeInPlace, quatToMatInto } from './so3';
 import { optimizePath, type PathProblem, type SmoothInfo, type SmoothOptions } from './smooth';
+import { coverageOverscan, defaultFillParams, FILL_OVERSCAN_ON, type FillParams, fillStats, overscanPx, segmentsFromPts,
+         selectSources, webFillOffsets } from './fill';
 
 export interface StabParams {
   /** 0..2, default 1 */
@@ -45,6 +47,10 @@ export interface StabParams {
   nRows?: number;
   /** exposure-averaged row orientations with a high-rate gyro (default true, as the engine) */
   exposureAvg?: boolean;
+  /** full-frame border fill (fill.ts; desktop default ON for the DJI O3): the output border may leave the source by
+   *  up to `overscan` x the source's short side where neighbouring frames saw the scene (default FILL_OVERSCAN_ON =
+   *  0.06), and the plan carries the fill sources the renderer pulls those pixels from. false/undefined = off */
+  fill?: boolean | { overscan?: number; params?: Partial<FillParams> };
   /** advanced solver overrides */
   smooth?: Partial<SmoothOptions>;
   log?: (msg: string) => void;
@@ -336,9 +342,24 @@ export function buildPlan(tel: Telemetry, p: StabParams, onProgress?: (f: number
     nFrames: F, fps: tel.fps, srcW, srcH, outW: refW, outH: refH, lens, camQ, camRows: rows, nRows,
     segments: tel.segments, gravityW: p.horizonLock ? gravityPerFrame(tel, ser) : undefined,
   };
+  // ---- full-frame fill: coverage-aware overscan of the crop box (camera-frame geometry, independent of the path)
+  const fillOpt = p.fill ? (typeof p.fill === 'object' ? p.fill : {}) : null;
+  const fprm: FillParams = { ...defaultFillParams(), offsets: webFillOffsets(srcW, srcH), ...(fillOpt?.params ?? {}) };
+  let cropExtend: Float64Array | undefined;
+  let overscanInfo: Record<string, unknown> | undefined;
+  const nAlong = 17;
+  if (fillOpt) {
+    t = now();
+    const cap = overscanPx(srcW, srcH, fillOpt.overscan ?? FILL_OVERSCAN_ON);
+    const cov = coverageOverscan(camQ, lens, srcW, srcH, cap, segmentsFromPts(tel.framePts), fprm, nAlong);
+    cropExtend = cov.E; overscanInfo = cov.info;
+    timings.overscan = (now() - t) / 1000;
+    t = now();
+  }
   const res = optimizePath(prob, {
     smoothness: p.smoothness ?? 1, fx0: fx0Ref, fxMax: fx0Ref * maxZoom, allowZoom: maxZoom > 1,
-    horizonLock: !!p.horizonLock, onProgress: prog(0.2, 0.97), log: p.log, ...(p.smooth ?? {}),
+    horizonLock: !!p.horizonLock, onProgress: prog(0.2, fillOpt ? 0.9 : 0.97), log: p.log,
+    ...(cropExtend ? { cropExtend, cropExtendN: nAlong } : {}), ...(p.smooth ?? {}),
   });
   timings.path = (now() - t) / 1000;
 
@@ -347,13 +368,24 @@ export function buildPlan(tel: Telemetry, p: StabParams, onProgress?: (f: number
   rowMatsFromCam(rows, res.virtQ, nRows, rows);
   timings.rowMats = (now() - t) / 1000;
   timings.total = (now() - T0) / 1000;
-  onProgress?.(1);
+  if (!fillOpt) onProgress?.(1);
   const outFx = new Float32Array(F);
   for (let k = 0; k < F; k++) outFx[k] = res.outFx[k] * pxScale;
   const fx0 = fx0Ref * pxScale;
+  const plan: Plan = { srcW, srcH, outW, outH, lens, framePts: Float64Array.from(tel.framePts), outFx, nRows,
+    rowMats: rows, readoutS: tel.readoutS };
+  if (fillOpt) {
+    t = now();
+    const tab = selectSources(plan, res.virtQ, fprm, prog(0.9, 0.99));
+    tab.meta.overscan = overscanInfo;
+    tab.meta.stats = fillStats(tab);
+    plan.fill = tab;
+    timings.fill = (now() - t) / 1000;
+    timings.total = (now() - T0) / 1000;
+    onProgress?.(1);
+  }
   return {
-    srcW, srcH, outW, outH, lens, framePts: Float64Array.from(tel.framePts), outFx,
-    nRows, rowMats: rows, readoutS: tel.readoutS,
+    ...plan,
     virtQ: res.virtQ, fx0, hfovDeg: 2 * Math.atan(outW / 2 / fx0) * 180 / Math.PI, exposureAvg: avg,
     smoothInfo: res.info, timings, refW, refH, pxScale,
     output: { ...geo, outW, outH },

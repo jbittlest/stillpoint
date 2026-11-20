@@ -8,18 +8,20 @@
  * Fixtures: test/fixtures/telemetry/<name>.json.gz, written by test/telemetry.golden.py (first 600 frames + their IMU
  * samples, ~400 frames / ~3000 IMU samples spread over the whole clip, flags, lens, warnings, timing extras, MP4
  * sample-table summaries). With STILLPOINT_TELEMETRY_FULL=<dir> (telemetry.golden.py --full <dir>) EVERY frame and
- * IMU sample is compared. Clips missing on this machine (unmounted SD card, ...) are skipped.
+ * IMU sample is compared. Clips missing on this machine (unmounted SD card, ...) are skipped, and so are iCloud
+ * placeholders (dataless files: reading one would download GBs onto a nearly full disk; STILLPOINT_ALLOW_DOWNLOAD=1
+ * reads them anyway) and fixtures older than the parser version that last changed that camera's timing model.
  * Tolerances: timestamps 1 us, quaternions 1e-6, flags / lens / segments / warnings identical.
  * Codec strings + decoder descriptions are cross-checked against mediabunny's independent MP4 demuxer.
  */
 import { afterAll, describe, expect, it } from 'vitest';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { mainAudioTrack, mainVideoTrack, openMp4, presentationTimes, readSamples, trackFps } from '../src/mp4';
-import { loadTelemetry } from '../src/telemetry';
+import { loadTelemetry, PARSER_VERSION } from '../src/telemetry';
 import type { Mp4Info, Telemetry } from '../src/types';
 import { closeFileBlobs, fileBlob } from './telemetry.nodeblob';
 
@@ -44,13 +46,29 @@ function b64f64(s: string): Float64Array {
   return out;
 }
 
+/** a file whose content is on this disk (not an iCloud "dataless" placeholder: 0 allocated blocks) */
+function isLocal(p: string): boolean {
+  if (process.env.STILLPOINT_ALLOW_DOWNLOAD === '1') return true;
+  const st = statSync(p);
+  return st.size === 0 || st.blocks * 512 >= 0.5 * st.size;
+}
+
 function findClip(name: string, size: number): string | null {
   for (const d of SEARCH) {
     const p = join(d, name);
-    if (existsSync(p)) return p;
+    if (existsSync(p)) return isLocal(p) ? p : null;
   }
   void size;
   return null;
+}
+
+/** parser version that last changed each camera's output (older fixtures are stale for that camera -> skipped) */
+const MODEL_VERSION: Array<[RegExp, number]> = [[/O4 Pro/, 9], [/Osmo Action 4/, 8]];
+function fixtureCurrent(fx: { camera: string; extras: { parser_version?: number } }): boolean {
+  const v = fx.extras.parser_version ?? 0;
+  if (v > PARSER_VERSION) return false;
+  for (const [re, need] of MODEL_VERSION) if (re.test(fx.camera)) return v >= need;
+  return true;
 }
 
 /** max |a-b| (NaN == NaN) */
@@ -79,7 +97,8 @@ afterAll(closeFileBlobs);
 describe('telemetry port vs Python engine', () => {
   for (const f of fixtures) {
     const fx = JSON.parse(gunzipSync(readFileSync(join(FIX, f))).toString('utf-8'));
-    const path = findClip(fx.file, fx.size);
+    const path = fixtureCurrent(fx) ? findClip(fx.file, fx.size) : null;
+    if (!fixtureCurrent(fx)) console.warn(`${f}: fixture from parser v${fx.extras.parser_version} is stale (regenerate)`);
     const run = path ? it : it.skip;
     run(`${fx.name} (${fx.file}, ${(fx.size / 2 ** 30).toFixed(2)} GiB)`, async () => {
       const blob = await fileBlob(path!);

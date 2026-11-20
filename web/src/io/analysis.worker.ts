@@ -8,6 +8,8 @@ import type { StabParams } from '../ui/contracts';
 import { openMp4 } from '../mp4';
 import { loadTelemetry } from '../telemetry';
 import { buildPlan } from '../plan';
+import { shiftTelemetry } from '../timecal';
+import type { TimecalOut } from './timecal.worker';
 import type { AnalysisIn, AnalysisOut, PlanSummary, TelemetrySummary } from './protocol';
 
 type Body = AnalysisOut extends infer T ? (T extends unknown ? Omit<T, 'gen'> : never) : never;
@@ -19,6 +21,11 @@ const postFor = (gen: number, m: Body, transfer: Transferable[] = []) => {
 };
 
 let tel: Telemetry | null = null;
+let clipFile: File | null = null;
+let clipInfo: import('../types').Mp4Info | null = null;
+/** calibrated picture offset of the current clip (s; 0 = the camera's own timing) */
+let timeOffsetS = 0;
+let timecalWorker: Worker | null = null;
 let ready: Promise<void> | null = null;
 let busy = false;
 let pending: { gen: number; id: number; params: StabParams } | null = null;
@@ -40,6 +47,8 @@ function summarize(t: Telemetry): TelemetrySummary {
 async function analyze(gen: number, file: File) {
   const post = (m: Body, t: Transferable[] = []) => postFor(gen, m, t);
   tel = null;
+  clipFile = file; clipInfo = null; timeOffsetS = 0;
+  timecalWorker?.terminate(); timecalWorker = null;
   let info;
   try {
     info = await openMp4(file);
@@ -48,6 +57,7 @@ async function analyze(gen: number, file: File) {
     return;
   }
   post({ type: 'info', info });
+  clipInfo = info;
   try {
     let last = 0;
     const t = await loadTelemetry(file, info, f => {
@@ -82,7 +92,7 @@ async function runPlans() {
       const t0 = performance.now();
       try {
         let last = 0;
-        const built = buildPlan(tel, req.params, f => {
+        const built = buildPlan(shiftTelemetry(tel, timeOffsetS), req.params, f => {
           const now = performance.now();
           if (now - last > 100) { last = now; post({ type: 'progress', stage: 'plan', f, id: req.id }); }
         });
@@ -105,11 +115,33 @@ async function runPlans() {
   }
 }
 
+/** timing self-calibration in its own worker (decoding + tracking must not hold up re-plans) */
+async function startTimecal(gen: number) {
+  if (ready) await ready;
+  if (gen !== curGen || !tel || !clipFile || !clipInfo || timecalWorker) return;
+  const w = timecalWorker = new Worker(new URL('./timecal.worker.ts', import.meta.url), { type: 'module', name: 'stillpoint-timecal' });
+  w.onmessage = (ev: MessageEvent<TimecalOut>) => {
+    const m = ev.data;
+    if (m.type === 'progress') { postFor(gen, { type: 'progress', stage: 'timecal', f: m.f }); return; }
+    w.terminate();
+    if (gen !== curGen) return;
+    if (m.result.applied) timeOffsetS = m.result.offsetS;
+    postFor(gen, { type: 'timecal', result: m.result });
+  };
+  w.onerror = e => {
+    w.terminate();
+    postFor(gen, { type: 'timecal', result: { version: 1, status: `failed: ${e.message || 'worker error'}`, applied: false, offsetS: 0, reasons: [] } });
+  };
+  w.postMessage({ file: clipFile, info: clipInfo, tel });
+}
+
 self.onmessage = (ev: MessageEvent<AnalysisIn>) => {
   const m = ev.data;
   if (m.type === 'analyze') {
     curGen = m.gen;
     ready = analyze(m.gen, m.file);
+  } else if (m.type === 'timecal') {
+    void startTimecal(m.gen);
   } else if (m.type === 'plan') {
     pending = { gen: m.gen, id: m.id, params: m.params };
     void runPlans();

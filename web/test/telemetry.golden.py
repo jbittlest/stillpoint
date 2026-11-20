@@ -58,11 +58,12 @@ CLIPS = {
     'oa4_0012': lambda: _first(os.path.join(DESK, 'DJI_20260927091931_0012_D.MP4'),       # OA4 1 kHz, 6.2 GiB, AUTO
                                os.path.join(SD, 'DJI_20260927091931_0012_D.MP4')),
     'o4p_0003': lambda: os.path.join(DESK, 'DJI_20260925151130_0003_D.MP4'),              # O4 Pro (bonus)
+    'o4p_0004': lambda: os.path.join(DESK, 'DJI_20260925151512_0004_D.MP4'),              # O4 Pro, held 1 kHz (v9)
     'o4p_0003_joined': lambda: os.path.join(DESK, 'DJI_20260925151130_0003_D_joined.MP4'),  # joined file (segments)
 }
-DEFAULT = ['o3_0026', 'oa4_0005', 'oa4_0002', 'oa4_0007', 'oa4_0012', 'o4p_0003', 'o4p_0003_joined']
+DEFAULT = ['o3_0026', 'oa4_0005', 'oa4_0002', 'oa4_0007', 'oa4_0012', 'o4p_0003', 'o4p_0004', 'o4p_0003_joined']
 HEAD = 600          # frames dumped completely (with their IMU samples)
-HEAD_BONUS = {'o4p_0003': 240, 'o4p_0003_joined': 240}   # keep the fixtures small (< 5 MB in total)
+HEAD_BONUS = {'o4p_0003': 240, 'o4p_0004': 240, 'o4p_0003_joined': 240}   # keep the fixtures small (< 5 MB in total)
 QUICK = {'oa4_0012', 'o4p_0003_joined'}                  # also dump probe_telemetry (quick look) for these
 STRIDED = 400       # frames spread over the whole clip
 STRIDED_IMU = 3000  # IMU samples spread over the whole clip

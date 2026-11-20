@@ -109,6 +109,9 @@ export interface Plan {
   nRows: number;
   rowMats: Float32Array /*F*nRows*9 row-major, M·r_virtual -> r_source; row j at y_j = j*(srcH-1)/(nRows-1)*/;
   readoutS: number;
+  /** extension: full-frame border fill sources (fill.ts selectSources; the path may then leave the source by the
+   *  fill overscan, and the renderer fills it from neighbouring frames) */
+  fill?: import('./fill').FillTable;
 }
 
 // ================================================================================================ export options

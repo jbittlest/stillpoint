@@ -593,3 +593,255 @@ fn coord_map(@builtin(global_invocation_id) gid: vec3u) {
   let o = 3u * (gid.y * P.dstW + gid.x);
   coordOut[o] = sc.x; coordOut[o + 1u] = sc.y; coordOut[o + 2u] = sc.z;
 }
+
+// ------------------------------------------------------------------------------------------ full-frame fill
+// Border synthesis from neighbouring source frames (src/fill.ts; WGSL twin of warp.metal sp_warp_luma_fill /
+// sp_warp_chroma_fill without the parallax mesh / gain of the desktop align pass). Frames come from a ring of
+// converted SLOTS (warp.ts: the convert pass's Y' / CbCr-per-block packed to r16float / rg16float by pack_y / pack_c):
+// slot 0 = the record's own frame, slots 1..4 = its fill sources. Per full-res output position X:
+//   main: S0 = source_coord(X) (rows M), d0 = signed distance inside the source (source px, < 0 outside);
+//   d0 >= FEATHER_MAIN, or no sources and d0 >= 0: the plain sample; no sources and d0 < 0: soft edge extension;
+//   else per source i (composite rows FM_i = M_j G_kj): S_i, w_i = smoothstep(0, FEATHER_NB, d_i) WEIGHT_i (0 outside),
+//   reference = the max-w candidate, w_i *= exp(-|v_i - v_ref|^2 / SIGMA^2) (per-pixel consistency),
+//   fill = (sum w_i v_i + FB_W v_fb) / (sum w_i + FB_W), v_fb = main sample if d0 >= 0 else the soft edge extension
+//   (source edge, 3x3 bilinear blur of radius 1 + FB_BLUR overshoot), out = mix(fill, main, smoothstep(0, FM, d0)).
+// Luma per output pixel, chroma once per 2x2 block at its chroma site (as the plain warp). Never black.
+struct FillP {
+  nSrc: u32, featherMain: f32, featherNb: f32, sigma: f32,
+  fbW: f32, fbBlur: f32, pad0: f32, pad1: f32,
+  weight: vec4f,
+};
+@group(0) @binding(24) var<uniform> FPu: FillP;
+@group(0) @binding(25) var fY0: texture_2d<f32>;
+@group(0) @binding(26) var fY1: texture_2d<f32>;
+@group(0) @binding(27) var fY2: texture_2d<f32>;
+@group(0) @binding(28) var fY3: texture_2d<f32>;
+@group(0) @binding(29) var fY4: texture_2d<f32>;
+@group(0) @binding(30) var fC0: texture_2d<f32>;
+@group(0) @binding(31) var fC1: texture_2d<f32>;
+@group(0) @binding(32) var fC2: texture_2d<f32>;
+@group(0) @binding(33) var fC3: texture_2d<f32>;
+@group(0) @binding(34) var fC4: texture_2d<f32>;
+@group(0) @binding(35) var<storage, read> FM: array<f32>;      // nSrc x nRows x 9 composite rows
+
+fn rows_apply_fm(y: f32, rv: vec3f, base: u32) -> vec3f {
+  let nr = f32(P.nRows);
+  let g = clamp(y * (nr - 1.0) / (P.srcH - 1.0), 0.0, nr - 1.0);
+  let j0 = min(i32(g), i32(P.nRows) - 2);
+  let f = g - f32(j0);
+  let a = base + u32(j0) * 9u;
+  let b = a + 9u;
+  let ra = vec3f(FM[a] * rv.x + FM[a + 1u] * rv.y + FM[a + 2u] * rv.z,
+                 FM[a + 3u] * rv.x + FM[a + 4u] * rv.y + FM[a + 5u] * rv.z,
+                 FM[a + 6u] * rv.x + FM[a + 7u] * rv.y + FM[a + 8u] * rv.z);
+  let rb = vec3f(FM[b] * rv.x + FM[b + 1u] * rv.y + FM[b + 2u] * rv.z,
+                 FM[b + 3u] * rv.x + FM[b + 4u] * rv.y + FM[b + 5u] * rv.z,
+                 FM[b + 6u] * rv.x + FM[b + 7u] * rv.y + FM[b + 8u] * rv.z);
+  return ra + (rb - ra) * f;
+}
+
+// the same 3-evaluation mapping as source_coord, for row stack `src` (-1 = M, else FM source src) -> (u, v, d)
+// with d = signed distance inside the source (source px; -1e30 behind the camera)
+fn src_coord_d(X: vec2f, src: i32) -> vec3f {
+  let rv = vec3f((X.x - P.outCx) / P.outFx, (X.y - P.outCy) / P.outFx, 1.0);
+  let iters = max(i32(P.iters), 1);
+  let base = u32(max(src, 0)) * P.nRows * 9u;
+  var y = 0.5 * (P.srcH - 1.0);
+  var ya = 0.0;
+  var ga = 0.0;
+  var uv = vec2f(0.0);
+  var z = 1.0;
+  for (var e = 0; e < iters; e++) {
+    var rc: vec3f;
+    if (src < 0) { rc = rows_apply(y, rv); } else { rc = rows_apply_fm(y, rv, base); }
+    uv = project(rc);
+    z = rc.z;
+    let g = uv.y - y;
+    var yn = uv.y;
+    if (e >= 1) {
+      let dy = y - ya;
+      if (dy != 0.0) {
+        let s = (g - ga) / dy;
+        if (s <= -0.1 && s >= -2.0) { yn = y - g / s; }
+      }
+    }
+    ya = y; ga = g; y = yn;
+  }
+  var d = -1e30;
+  if (z > 0.0) { d = min(min(uv.x + 0.5, P.srcW - 0.5 - uv.x), min(uv.y + 0.5, P.srcH - 0.5 - uv.y)); }
+  return vec3f(uv, d);
+}
+
+fn smooth01(e1: f32, x: f32) -> f32 {
+  let t = clamp(x / max(e1, 1e-6), 0.0, 1.0);
+  return t * t * (3.0 - 2.0 * t);
+}
+
+// bilinear (clamped taps) for the soft edge extension
+fn bilin(t: texture_2d<f32>, s: vec2f) -> vec2f {
+  let mx = vec2i(textureDimensions(t)) - 1;
+  let fl = floor(s);
+  let f = s - fl;
+  let b = vec2i(fl);
+  let a00 = textureLoad(t, clamp(b, vec2i(0), mx), 0).xy;
+  let a10 = textureLoad(t, clamp(b + vec2i(1, 0), vec2i(0), mx), 0).xy;
+  let a01 = textureLoad(t, clamp(b + vec2i(0, 1), vec2i(0), mx), 0).xy;
+  let a11 = textureLoad(t, clamp(b + vec2i(1, 1), vec2i(0), mx), 0).xy;
+  return mix(mix(a00, a10, f.x), mix(a01, a11, f.x), f.y);
+}
+// soft edge extension: the texture's edge nearest to s, 3x3 bilinear blur of radius 1 + blur * overshoot
+fn edge_ext(t: texture_2d<f32>, s: vec2f) -> vec2f {
+  let mx = vec2f(textureDimensions(t)) - 1.0;
+  let c = clamp(s, vec2f(0.0), mx);
+  let r = 1.0 + FPu.fbBlur * length(s - c);
+  var acc = vec2f(0.0);
+  for (var j = -1; j <= 1; j++) {
+    for (var i = -1; i <= 1; i++) { acc += bilin(t, c + r * vec2f(f32(i), f32(j))); }
+  }
+  return acc * (1.0 / 9.0);
+}
+
+fn nb_y(i: i32, s: vec2f) -> f32 {
+  switch i {
+    case 0: { return sample1(fY1, s); }
+    case 1: { return sample1(fY2, s); }
+    case 2: { return sample1(fY3, s); }
+    default: { return sample1(fY4, s); }
+  }
+}
+fn nb_c(i: i32, s: vec2f) -> vec2f {
+  switch i {
+    case 0: { return sample2(fC1, s); }
+    case 1: { return sample2(fC2, s); }
+    case 2: { return sample2(fC3, s); }
+    default: { return sample2(fC4, s); }
+  }
+}
+
+// candidate combination (luma: .x, chroma: .xy), sp_fill_combine
+fn fill_combine(v: array<vec2f, 4>, w: array<f32, 4>, n: i32, vfb: vec2f) -> vec2f {
+  var best = -1;
+  var bw = 0.0;
+  for (var i = 0; i < n; i++) { if (w[i] > bw) { bw = w[i]; best = i; } }
+  let sig = FPu.sigma;
+  let fbw = max(FPu.fbW, 1e-6);
+  var acc = vfb * fbw;
+  var ws = fbw;
+  for (var i = 0; i < n; i++) {
+    var wi = w[i];
+    if (wi <= 0.0) { continue; }
+    if (sig > 0.0 && best >= 0 && i != best) {
+      let d = v[i] - v[best];
+      wi *= exp(-dot(d, d) / (sig * sig));
+    }
+    acc += wi * v[i];
+    ws += wi;
+  }
+  return acc / ws;
+}
+
+// filled luma at full-res output position X
+fn fill_y(X: vec2f) -> f32 {
+  let s0 = src_coord_d(X, -1);
+  let d0 = s0.z;
+  let fm = FPu.featherMain;
+  let n = i32(min(FPu.nSrc, 4u));
+  var vm = 0.0;
+  if (d0 >= 0.0) { vm = sample1(fY0, s0.xy); }
+  if (d0 >= fm || (n <= 0 && d0 >= 0.0)) { return vm; }
+  if (n <= 0) { return edge_ext(fY0, s0.xy).x; }
+  var cv: array<vec2f, 4>;
+  var cw: array<f32, 4>;
+  for (var i = 0; i < n; i++) {
+    let si = src_coord_d(X, i);
+    cw[i] = 0.0;
+    cv[i] = vec2f(0.0);
+    if (si.z > 0.0) {
+      cw[i] = smooth01(FPu.featherNb, si.z) * FPu.weight[i];
+      cv[i] = vec2f(nb_y(i, si.xy), 0.0);
+    }
+  }
+  var vfb = vec2f(vm, 0.0);
+  if (d0 < 0.0) { vfb = vec2f(edge_ext(fY0, s0.xy).x, 0.0); }
+  let f = fill_combine(cv, cw, n, vfb).x;
+  var a = 0.0;
+  if (d0 >= 0.0) { a = smooth01(fm, d0); }
+  return f + (vm - f) * a;
+}
+
+// filled CbCr at the full-res output position Xc of a chroma site
+fn fill_c(Xc: vec2f) -> vec2f {
+  let s0 = src_coord_d(Xc, -1);
+  let d0 = s0.z;
+  let c0 = vec2f(s0.x * 0.5, (s0.y - 0.5) * 0.5);
+  let fm = FPu.featherMain;
+  let n = i32(min(FPu.nSrc, 4u));
+  var vm = vec2f(0.0);
+  if (d0 >= 0.0) { vm = sample2(fC0, c0); }
+  if (d0 >= fm || (n <= 0 && d0 >= 0.0)) { return vm; }
+  if (n <= 0) { return edge_ext(fC0, c0); }
+  var cv: array<vec2f, 4>;
+  var cw: array<f32, 4>;
+  for (var i = 0; i < n; i++) {
+    let si = src_coord_d(Xc, i);
+    cw[i] = 0.0;
+    cv[i] = vec2f(0.0);
+    if (si.z > 0.0) {
+      cw[i] = smooth01(FPu.featherNb, si.z) * FPu.weight[i];
+      cv[i] = nb_c(i, vec2f(si.x * 0.5, (si.y - 0.5) * 0.5));
+    }
+  }
+  var vfb = vm;
+  if (d0 < 0.0) { vfb = edge_ext(fC0, c0); }
+  let f = fill_combine(cv, cw, n, vfb);
+  var a = 0.0;
+  if (d0 >= 0.0) { a = smooth01(fm, d0); }
+  return f + (vm - f) * a;
+}
+
+@compute @workgroup_size(8, 8)
+fn warp_fill(@builtin(global_invocation_id) gid: vec3u) {
+  let p0 = 2u * gid.xy;
+  if (p0.x >= P.dstW || p0.y >= P.dstH) { return; }
+  let cc = fill_c(vec2f(f32(p0.x), f32(p0.y) + 0.5));
+  for (var dy = 0u; dy < 2u; dy++) {
+    for (var dx = 0u; dx < 2u; dx++) {
+      let p = p0 + vec2u(dx, dy);
+      if (p.x < P.dstW && p.y < P.dstH) {
+        let y = fill_y(vec2f(p));
+        emit(p, to_rgb(vec3f(y, cc)), y);
+      }
+    }
+  }
+}
+
+@compute @workgroup_size(8, 8)
+fn warp_ss_fill(@builtin(global_invocation_id) gid: vec3u) {
+  let p0 = 2u * gid.xy;
+  if (p0.x >= P.dstW || p0.y >= P.dstH) { return; }
+  textureStore(ssCw, gid.xy, vec4f(fill_c(out_pos(vec2f(f32(p0.x), f32(p0.y) + 0.5))), 0.0, 1.0));
+  for (var dy = 0u; dy < 2u; dy++) {
+    for (var dx = 0u; dx < 2u; dx++) {
+      let p = p0 + vec2u(dx, dy);
+      if (p.x < P.dstW && p.y < P.dstH) {
+        textureStore(ssYw, p, vec4f(fill_y(out_pos(vec2f(p))), 0.0, 0.0, 1.0));
+      }
+    }
+  }
+}
+
+// ---- slot packing (render passes): the convert pass's float intermediates -> f16 ring slots
+@vertex
+fn pack_vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  let x = f32((i << 1u) & 2u) * 2.0 - 1.0;
+  let y = f32(i & 2u) * 2.0 - 1.0;
+  return vec4f(x, y, 0.0, 1.0);
+}
+@fragment
+fn pack_y(@builtin(position) p: vec4f) -> @location(0) vec4f {
+  return vec4f(textureLoad(texY, vec2i(p.xy), 0).x, 0.0, 0.0, 1.0);
+}
+@fragment
+fn pack_c(@builtin(position) p: vec4f) -> @location(0) vec4f {
+  return vec4f(textureLoad(texCH, vec2i(p.xy), 0).xy, 0.0, 1.0);
+}

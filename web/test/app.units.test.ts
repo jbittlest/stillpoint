@@ -6,6 +6,7 @@ import { verdict, type Caps } from '../src/ui/caps';
 import { FrameIndex } from '../src/io/decode';
 import { planIndexer } from '../src/io/pipeline';
 import type { Mp4Track, Plan } from '../src/types';
+import { fillDefaultFor, gyroHealthNotes, timingFact } from '../src/ui/health';
 
 describe('format', () => {
   it('times', () => {
@@ -208,5 +209,41 @@ describe('export options: timing', () => {
     expect(doneAudioNote({ sourceAudio: true, audioDropped: true, audioPackets: 0, timeMode: 'slowmo' })).toBe('no sound (slow motion)');
     expect(doneAudioNote({ sourceAudio: true, audioDropped: false, audioPackets: 377, timeMode: 'realtime' })).toBe('');
     expect(doneAudioNote({ sourceAudio: true, audioDropped: false, audioPackets: 0, timeMode: 'realtime' })).toBe('sound not copied');
+  });
+});
+
+// ---------------------------------------------------------------- gyro-health notes, per-camera defaults (ui/health.ts)
+describe('gyro health notes', () => {
+  it('fill default follows the desktop engine (O3 only)', () => {
+    expect(fillDefaultFor('DJI O3 (O3 Air Unit)')).toBe(true);
+    expect(fillDefaultFor('DJI O3')).toBe(true);
+    expect(fillDefaultFor('DJI O4 Pro')).toBe(false);
+    expect(fillDefaultFor('DJI Osmo Action 4')).toBe(false);
+    expect(fillDefaultFor(undefined)).toBe(false);
+  });
+  it('translates the parser warnings a user should see, once each', () => {
+    const n = gyroHealthNotes([
+      'segment 0: IMU blocks do not tile a uniform grid (max resid 300 us) -- samples may be missing',
+      'segment 1: IMU blocks do not tile a uniform grid (max resid 400 us) -- samples may be missing',
+      'segment 0: 50% of attitude samples repeat (held stream); de-duplicated at the run midpoint (+0.25 ms, unverified)',
+      'djmd samples 100 != video frames 101; paired by index, truncated to min',
+      'something purely diagnostic',
+    ]);
+    expect(n.length).toBe(3);
+    expect(n[0].level).toBe('warn');
+    expect(n[1].text).toContain('50%');
+    expect(n[2].text).toContain('100 entries for 101 video frames');
+    expect(gyroHealthNotes([])).toEqual([]);
+  });
+});
+
+describe('timing fact', () => {
+  it('describes the calibration outcome', () => {
+    expect(timingFact(undefined, false)).toBeNull();
+    expect(timingFact(undefined, true)).toMatch(/Checking/);
+    expect(timingFact({ status: 'ok', applied: true, offsetMs: 0.42 }, true)).toBe('Corrected by +0.42 ms (measured on the picture)');
+    expect(timingFact({ status: 'ok', applied: false, offsetMs: 0.03 }, true)).toBe('Camera timing confirmed by the picture');
+    expect(timingFact({ status: 'ok', applied: false, offsetMs: -0.3 }, true)).toMatch(/−0\.30 ms, not certain/);
+    expect(timingFact({ status: 'no window with enough rotation', applied: false }, true)).toMatch(/too little motion/);
   });
 });

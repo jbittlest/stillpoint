@@ -284,6 +284,10 @@ try {
     await page.screenshot({ path: join(shotsDir, `${TAG}phone-top.png`) });
   }
   result.pageErrors = errors.slice(0, 10);
+  // timing self-calibration outcome (runs in the background once the first plan is on screen)
+  result.timecal = await page.evaluate(() => window.__stillpoint?.clip?.timecal ?? null).catch(() => null);
+  log('timecal', JSON.stringify(result.timecal && { status: result.timecal.status, applied: result.timecal.applied,
+    offsetMs: result.timecal.offsetMs, sigmaMs: result.timecal.sigmaMs, reasons: result.timecal.reasons, seconds: result.timecal.seconds }));
 } catch (e) {
   console.error('[export e2e] FAILED', e);
   result.failure = String(e?.message ?? e);
@@ -293,7 +297,7 @@ try {
   await srv.close();
   result.vtAfter = vt();
   writeFileSync(join(OUT, `result${TAG ? '-' + TAG.replace(/[^\w]+$/, '') : ''}.json`), JSON.stringify(result, null, 1));
-  console.log(JSON.stringify(result.runs.map(r => ({ name: r.name, pass: r.pass, failure: r.failure, checks: r.checks, edges: r.edges, probe: r.probe, wallS: r.wallS, retime: r.export?.retime, renderer: r.export?.renderer, warpMode: r.export?.warpMode, codec: r.export?.codec, bytes: r.bytes })), null, 1));
+  console.log(JSON.stringify(result.runs.map(r => ({ name: r.name, pass: r.pass, failure: r.failure, checks: r.checks, edges: r.edges, probe: r.probe, wallS: r.wallS, retime: r.export?.retime, renderer: r.export?.renderer, fill: r.export?.fill, warpMode: r.export?.warpMode, codec: r.export?.codec, bytes: r.bytes })), null, 1));
   console.log(`VT ${result.vtBefore} -> ${result.vtAfter}`);
   process.exit(exitCode);
 }

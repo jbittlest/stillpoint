@@ -72,6 +72,8 @@ export interface RenderResult {
   /** decoded source frames per colour class ('<pixel format>|<transfer tag>', warp.ts colorClassOf): the browser's
    *  import conversion follows each frame's own tag, and one decoder does not always tag every frame alike */
   colorTags: Record<string, number>;
+  /** full-frame fill renderer counters (fill exports only) */
+  fill?: import('../gpu/warp').FillRenderStats;
   /** where the render loop spent its time (ms): waiting for decoded frames, for encoder/muxer room, in warp() */
   timing: { waitDecode: number; waitEncode: number; warp: number; encodeCall: number; flush: number; finalize: number };
 }
@@ -274,25 +276,26 @@ export async function renderClip(job: RenderJob): Promise<RenderResult> {
       ? await ShutterRenderer.create(warper, sched, { pts: index.pts.subarray(job.first, job.last + 1), shutterS: job.shutterS, record: recordOf, transfer: job.blendTransfer ?? 'bt709' })
       : await RetimeRenderer.create(warper, sched, { transfer: job.blendTransfer ?? 'bt709', record: recordOf });
     dec = job.frames(job.first, job.last);
-    for (;;) {
-      if (signal.aborted) throw abortError();
+    // full-frame fill (warper.fillActive, not with the gyro shutter): every decoded frame is converted into the
+    // Warper's slot ring at once (and closed: the decoder's frame pool stays free), and record j is warped once the
+    // frames its fill sources may come from (up to fillLookahead records ahead) are in the ring
+    const fillQ = warper.fillActive && !(rr instanceof ShutterRenderer);
+    const D = fillQ ? warper.fillLookahead : 0;
+    const queue: Array<{ stub: VideoFrame; pres: number }> = [];
+    const stubOf = (f: VideoFrame): VideoFrame => ({ timestamp: f.timestamp, duration: f.duration, displayWidth: f.displayWidth,
+      displayHeight: f.displayHeight, codedWidth: f.codedWidth, codedHeight: f.codedHeight, format: f.format,
+      colorSpace: f.colorSpace, close() { /* nothing held */ } }) as unknown as VideoFrame;
+    /** warp + encode source frame `pres` (`wf`: the frame or its fill stub); `shownSrc`: the decoded frame the
+     *  before/after preview shows (null = none) */
+    const pushOne = async (wf: VideoFrame, pres: number, shownSrc: VideoFrame | null) => {
       let tA = performance.now();
-      const got = await dec.next();
-      tm.waitDecode += performance.now() - tA;
-      if (!got) break;
-      const { frame: f, pres } = got;
-      if (pres < job.first || pres > job.last) { f.close(); continue; }
-      srcDone++;
-      const tag = colorClassOf(f);
-      colorTags[tag] = (colorTags[tag] ?? 0) + 1;
-      tA = performance.now();
       await waitEncoder();
       tm.waitEncode += performance.now() - tA;
-      if (signal.aborted) { f.close(); throw abortError(); }
-      let outs: VideoFrame[];
+      if (signal.aborted) throw abortError();
       tA = performance.now();
-      try { outs = rr.push(f, pres - job.first); } catch (e) { f.close(); throw e; }
+      const outs = rr!.push(wf, pres - job.first);
       tm.warp += performance.now() - tA;
+      if (fillQ) warper.releaseBelow(record[pres - job.first] + 1 - D);
       tA = performance.now();
       let shown = false;
       try {
@@ -303,16 +306,47 @@ export async function renderClip(job: RenderJob): Promise<RenderResult> {
         }
         const now = performance.now();
         tm.encodeCall += now - tA;
-        if (outs.length && job.onPreview && now - lastPreview > (job.previewEveryMs ?? 250)) {
+        if (shownSrc && outs.length && job.onPreview && now - lastPreview > (job.previewEveryMs ?? 250)) {
           lastPreview = now; shown = true;
-          try { job.onPreview(f, outs[outs.length - 1], pres); } catch { /* preview is best-effort */ }
+          try { job.onPreview(shownSrc, outs[outs.length - 1], pres); } catch { /* preview is best-effort */ }
         }
       } finally {
         for (const o of outs) o.close();
-        f.close();
       }
       const now = performance.now();
       if (shown || now - lastProgress > 200) { lastProgress = now; report('rendering'); }
+    };
+    for (;;) {
+      if (signal.aborted) throw abortError();
+      const tA = performance.now();
+      const got = await dec.next();
+      tm.waitDecode += performance.now() - tA;
+      if (!got) break;
+      const { frame: f, pres } = got;
+      if (pres < job.first || pres > job.last) { f.close(); continue; }
+      srcDone++;
+      const tag = colorClassOf(f);
+      colorTags[tag] = (colorTags[tag] ?? 0) + 1;
+      try {
+        if (!fillQ) await pushOne(f, pres, f);
+        else {
+          const tI = performance.now();
+          warper.ingest(f, record[pres - job.first]);
+          tm.warp += performance.now() - tI;
+          queue.push({ stub: stubOf(f), pres });
+          while (queue.length && queue[0].pres + D <= pres) {
+            const q = queue.shift()!;
+            await pushOne(q.stub, q.pres, f);
+          }
+        }
+      } finally {
+        f.close();
+      }
+    }
+    while (queue.length) {
+      if (signal.aborted) throw abortError();
+      const q = queue.shift()!;
+      await pushOne(q.stub, q.pres, null);
     }
     if (srcDone < nSrc || !rr.done) throw new Error(`Decoder produced ${srcDone} of ${nSrc} frames`);
     let tB = performance.now();
@@ -335,6 +369,7 @@ export async function renderClip(job: RenderJob): Promise<RenderResult> {
       audioPackets: writer.audioPackets, blob, sinkKind: job.sink.kind, name: job.sink.name, planMisses,
       width: warper.width, height: warper.height, outFps, durationS, timeMode, sourceFrames: srcDone, sourceAudio, audioDropped,
       warpMode: warper.scaling.mode, renderer: rr instanceof ShutterRenderer ? 'shutter' : 'frames', retime: { ...rr.stats },
+      fill: warper.fillStats ?? undefined,
       // (the schedule's "no blur at this rate" note does not apply to the gyro shutter)
       warnings: (sched.warnings ?? []).filter(w => !(rr instanceof ShutterRenderer && /^motion blur/.test(w))),
       colorTags,

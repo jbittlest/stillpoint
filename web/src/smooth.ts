@@ -72,6 +72,12 @@ export interface SmoothOptions {
   horizonLock?: boolean;
   /** source-pixel margin kept inside the image (resampling kernel + border sampling), default 8 */
   marginPx?: number;
+  /** full-frame fill (fill.ts coverageOverscan): F*4*cropExtendN source px by which the output border of frame k may
+   *  leave the source beyond its [left, top, right, bottom] edge, as a profile of cropExtendN points along each edge
+   *  (left/right: top->bottom, top/bottom: left->right; a sample uses the min of the two nearest points; smooth.py
+   *  crop_extend). Undefined = 0 (the plain crop constraint) */
+  cropExtend?: Float64Array;
+  cropExtendN?: number;
   /** max |d log(zoom)/dt| in 1/s, default 0.04 (as smooth.py) */
   maxZoomRate?: number;
   /** zoom plateaus bridge gaps shorter than this (s), default 2 */
@@ -489,6 +495,26 @@ export function optimizePath(P: PathProblem, opt: SmoothOptions): SmoothResult {
   const f = fx0;
   const m = opt.marginPx ?? 8.0;
   const loX = m, hiX = P.srcW - 1 - m, loY = m, hiY = P.srcH - 1 - m;
+  // crop slack of source point (u, v) of frame k: [left, right, top, bottom] into sl4, returns their min
+  const ext = opt.cropExtend, extN = Math.max(1, opt.cropExtendN ?? 1);
+  if (ext && ext.length !== F * 4 * extN) throw new Error(`cropExtend: ${ext.length} values, expected ${F * 4 * extN}`);
+  const sl4 = new Float64Array(4);
+  const prof = (k: number, e: number, t: number): number => {
+    const b = (k * 4 + e) * extN;
+    if (extN === 1) return Math.max(ext![b], 0);
+    const g = Math.min(Math.max(t, 0), 1) * (extN - 1);
+    const i0 = Math.min(Math.floor(g), extN - 2);
+    return Math.max(Math.min(ext![b + i0], ext![b + i0 + 1]), 0);
+  };
+  const slack = (k: number, u: number, v: number): number => {
+    if (!ext) { sl4[0] = u - loX; sl4[1] = hiX - u; sl4[2] = v - loY; sl4[3] = hiY - v; }
+    else {
+      const tx = u / (P.srcW - 1), ty = v / (P.srcH - 1);
+      sl4[0] = u - loX + prof(k, 0, ty); sl4[1] = hiX + prof(k, 2, ty) - u;
+      sl4[2] = v - loY + prof(k, 1, tx); sl4[3] = hiY + prof(k, 3, tx) - v;
+    }
+    return Math.min(sl4[0], sl4[1], sl4[2], sl4[3]);
+  };
   const trs = opt.trustRad ?? [0.25, 0.1, 0.04, 0.015, 0.006];
   const nMain = opt.sqpIters ?? trs.length;
   const nRepair = opt.repairIters ?? 3;
@@ -569,8 +595,8 @@ export function optimizePath(P: PathProblem, opt: SmoothOptions): SmoothResult {
     rows.n = 0;
     let maxViol = -Infinity;
     const doRow = (k: number, jac: boolean) => {
-      const sx0 = mr[0] - loX, sx1 = hiX - mr[0], sy0 = mr[1] - loY, sy1 = hiY - mr[1];
-      let s = Math.min(sx0, sx1, sy0, sy1);
+      let s = slack(k, mr[0], mr[1]);
+      const sx0 = sl4[0], sx1 = sl4[1], sy0 = sl4[2], sy1 = sl4[3];
       if (mr[2] <= 0) s = Math.min(s, -1e3); // behind the camera: hard violation
       if (s < minSlack[k]) minSlack[k] = s;
       if (!jac || tr === null) return;
@@ -594,14 +620,14 @@ export function optimizePath(P: PathProblem, opt: SmoothOptions): SmoothResult {
       for (let s = 0; s < nFixed; s++) {
         mapper.map(k, Vm, 9 * k, fo, samples[2 * s], samples[2 * s + 1], false, farPx);
         pf[2 * s] = mr[0]; pf[2 * s + 1] = mr[1];
-        const sl = Math.min(mr[0] - loX, hiX - mr[0], mr[1] - loY, hiY - mr[1]);
+        const sl = slack(k, mr[0], mr[1]);
         if (sl < reachAll || mr[2] <= 0) { mapper.map(k, Vm, 9 * k, fo, samples[2 * s], samples[2 * s + 1], true); doRow(k, true); }
         else doRow(k, false);
       }
       adaptivePoints();
       for (let e = 0; e < 4; e++) {
         mapper.map(k, Vm, 9 * k, fo, adapt[2 * e], adapt[2 * e + 1], false, farPx);
-        const sl = Math.min(mr[0] - loX, hiX - mr[0], mr[1] - loY, hiY - mr[1]);
+        const sl = slack(k, mr[0], mr[1]);
         if (sl < reachAll || mr[2] <= 0) { mapper.map(k, Vm, 9 * k, fo, adapt[2 * e], adapt[2 * e + 1], true); doRow(k, true); }
         else doRow(k, false);
       }
@@ -1035,12 +1061,12 @@ export function optimizePath(P: PathProblem, opt: SmoothOptions): SmoothResult {
       for (let s = 0; s < nFixed; s++) {
         mapper.map(k, Vm, 9 * k, fo, samples[2 * s], samples[2 * s + 1], false);
         pf[2 * s] = mr[0]; pf[2 * s + 1] = mr[1];
-        if (mr[2] <= 0 || Math.min(mr[0] - loX, hiX - mr[0], mr[1] - loY, hiY - mr[1]) < -0.05) return false;
+        if (mr[2] <= 0 || slack(k, mr[0], mr[1]) < -0.05) return false;
       }
       adaptivePoints();
       for (let e = 0; e < 4; e++) {
         mapper.map(k, Vm, 9 * k, fo, adapt[2 * e], adapt[2 * e + 1], false);
-        if (mr[2] <= 0 || Math.min(mr[0] - loX, hiX - mr[0], mr[1] - loY, hiY - mr[1]) < -0.05) return false;
+        if (mr[2] <= 0 || slack(k, mr[0], mr[1]) < -0.05) return false;
       }
       return true;
     };
@@ -1107,7 +1133,7 @@ export function optimizePath(P: PathProblem, opt: SmoothOptions): SmoothResult {
       let worst = violTol, wi = -1;
       for (let s = 0; s < dense.length / 2; s++) {
         mapper.map(k, Vm, 9 * k, fo, dense[2 * s], dense[2 * s + 1], false);
-        let v = -Math.min(mr[0] - loX, hiX - mr[0], mr[1] - loY, hiY - mr[1]);
+        let v = -slack(k, mr[0], mr[1]);
         if (mr[2] <= 0) v = 1e3;
         if (v > worst) { worst = v; wi = s; }
       }
@@ -1163,7 +1189,7 @@ export function optimizePath(P: PathProblem, opt: SmoothOptions): SmoothResult {
  * renderer-exact mapping (smooth.check_crop). virtQ F*4, outFx F.
  */
 export function checkCrop(P: PathProblem, virtQ: Float64Array, outFx: ArrayLike<number>, nPerEdge = 64,
-                          marginPx = 0): Float64Array {
+                          marginPx = 0, cropExtend?: Float64Array, cropExtendN = 1): Float64Array {
   const mapper = new CropMapper(P);
   const pts = denseBorder(P.outW, P.outH, nPerEdge);
   const Vm = new Float64Array(9);
@@ -1176,6 +1202,16 @@ export function checkCrop(P: PathProblem, virtQ: Float64Array, outFx: ArrayLike<
       mapper.map(k, Vm, 0, outFx[k], pts[2 * s], pts[2 * s + 1], false);
       const r = mapper.r;
       let x = Math.max(lo - r[0], r[0] - hiX, lo - r[1], r[1] - hiY);
+      if (cropExtend) {   // fill overscan: the box grows per edge (min of the two nearest profile points)
+        const n = Math.max(1, cropExtendN), b = k * 4 * n;
+        const pr = (e: number, t: number) => {
+          if (n === 1) return cropExtend[b + e];
+          const g = Math.min(Math.max(t, 0), 1) * (n - 1), i0 = Math.min(Math.floor(g), n - 2);
+          return Math.min(cropExtend[b + e * n + i0], cropExtend[b + e * n + i0 + 1]);
+        };
+        const tx = r[0] / (P.srcW - 1), ty = r[1] / (P.srcH - 1);
+        x = Math.max(lo - pr(0, ty) - r[0], r[0] - hiX - pr(2, ty), lo - pr(1, tx) - r[1], r[1] - hiY - pr(3, tx));
+      }
       if (r[2] <= 0) x = Math.max(x, 1e3);
       if (x > v) v = x;
     }

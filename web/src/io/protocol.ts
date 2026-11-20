@@ -37,12 +37,16 @@ export interface PlanSummary {
 // ── analysis worker ──
 export type AnalysisIn =
   | { type: 'analyze'; gen: number; file: File }
-  | { type: 'plan'; gen: number; id: number; params: StabParams };
+  | { type: 'plan'; gen: number; id: number; params: StabParams }
+  /** run the timing self-calibration once for the current clip (src/timecal.ts; plans built after a confident
+   *  result use the calibrated offset) */
+  | { type: 'timecal'; gen: number };
 
 /** every analysis message carries `gen`: the clip it belongs to (messages for an older clip are dropped) */
 export type AnalysisOut = ({ gen: number }) & (
   | { type: 'info'; info: Mp4Info }
-  | { type: 'progress'; stage: 'telemetry' | 'plan'; f: number; id?: number }
+  | { type: 'progress'; stage: 'telemetry' | 'plan' | 'timecal'; f: number; id?: number }
+  | { type: 'timecal'; result: import('../timecal').TimecalResult }
   | { type: 'telemetry'; summary: TelemetrySummary }
   | { type: 'plan'; id: number; plan: Plan; summary: PlanSummary; ms: number }
   | { type: 'error'; stage: 'open' | 'telemetry' | 'plan'; message: string; id?: number });

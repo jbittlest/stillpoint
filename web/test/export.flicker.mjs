@@ -27,7 +27,8 @@ const TARGET = opt('target', 'dev');
 const OUT = opt('out', join(homedir(), 'Library/Application Support/Stillpoint/scratch/fixer/flicker'));
 const KEEP = !!opt('keep', false);
 const CLIPS = {
-  o3: { path: join(process.env.STILLPOINT_O3_DIR ?? join(homedir(), 'Desktop/untitled folder 4'), 'DJI_0026.MP4') },
+  // (window [0, 4.5] = all of DJI_0026; keeps a longer stand-in clip's export short)
+  o3: { path: join(process.env.STILLPOINT_O3_DIR ?? join(homedir(), 'Desktop/untitled folder 4'), 'DJI_0026.MP4'), window: [0, 4.5] },
   oa4: { path: process.env.CLIP_OA4 ?? join(homedir(), 'Desktop/DJI_20260927091931_0012_D.MP4'), window: [0, 8] },
 };
 const CONFIGS = {

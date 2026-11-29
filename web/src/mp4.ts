@@ -14,13 +14,128 @@
  */
 import type { Mp4Info, Mp4Track } from './types';
 
+// ------------------------------------------------------------------------------------------------ read failures
+/*
+ * Reading the clip's bytes can fail for reasons that have nothing to do with video decoding: the file the user picked
+ * stops being readable mid-session — it was moved or renamed, it was still copying, the SD card was disconnected, or
+ * macOS iCloud ("Optimise Mac Storage") removed the local copy. Browsers report that from Blob reads as a DOMException:
+ * NotFoundError ("A requested file or directory could not be found…"), NotReadableError (the file changed or lost
+ * permission after it was picked), SecurityError, or a read aborted because the file changed.
+ *
+ * Every byte read of the clip goes through readBytes (mp4.ts), which retries such failures a few times with a short
+ * backoff (a card that reconnects, a sync that finishes) and otherwise throws a FileReadError. Decoding code must treat a
+ * FileReadError as "the file is gone", never as a decoder failure: no decoder fallback, no retries with other configs,
+ * and the UI offers to choose the file again.
+ */
+
+/** DOMException names a Blob read raises when the underlying file is gone / changed / no longer accessible. */
+export const READ_ERROR_NAMES = ['NotFoundError', 'NotReadableError', 'SecurityError', 'AbortError', 'InvalidStateError'] as const;
+/** Node fs codes for the same situations (headless tests read clips through Node). */
+const NODE_READ_CODES = ['ENOENT', 'EIO', 'EACCES', 'EPERM', 'ENXIO', 'ESTALE', 'EBADF'];
+
+/** Backoff between attempts (ms): 4 attempts over ~2 s. */
+export const READ_RETRY_DELAYS = [250, 600, 1200];
+
+/** The clip's bytes could not be read (after retries): the file became unavailable. Never a decoder problem. */
+export class FileReadError extends Error {
+  readonly causeName: string;
+  readonly causeMessage: string;
+  readonly cause: unknown;
+  readonly attempts: number;
+  readonly start: number;
+  readonly end: number;
+  constructor(cause: unknown, attempts: number, start = -1, end = -1) {
+    const c = cause as { name?: string; message?: string; code?: string } | null;
+    const cn = c?.name && c.name !== 'Error' ? c.name : c?.code ?? 'Error';
+    const cm = c?.message ?? String(cause);
+    super(`the video file could not be read${start >= 0 ? ` (bytes ${start}–${end})` : ''} after ${attempts} attempt${attempts === 1 ? '' : 's'}: ${cn}: ${cm}`);
+    this.name = 'FileReadError';
+    this.cause = cause; this.attempts = attempts; this.start = start; this.end = end;
+    this.causeName = cn;
+    this.causeMessage = cm;
+  }
+}
+
+/**
+ * Is `e` an error raised by READING the file (as opposed to a decoder / parser error)? `raw`: also accept the
+ * underlying DOMException (as thrown by Blob.arrayBuffer()); AbortError is only accepted raw because elsewhere it means
+ * "cancelled by us".
+ */
+export function isReadFailure(e: unknown, raw = false): boolean {
+  if (e == null || typeof e !== 'object') return false;
+  if (e instanceof FileReadError || (e as Error).name === 'FileReadError') return true;
+  const kind = (e as { report?: { kind?: string } }).report?.kind ?? (e as { kind?: string }).kind;
+  if (kind === 'file-unavailable') return true;
+  if (!raw) {
+    const n = (e as Error).name;
+    return n === 'NotFoundError' || n === 'NotReadableError' || n === 'SecurityError';
+  }
+  return isRawReadError(e);
+}
+
+/** A raw error from a Blob read that means the file became unavailable (retry-worthy). */
+export function isRawReadError(e: unknown): boolean {
+  if (e == null || typeof e !== 'object') return false;
+  const x = e as { name?: string; code?: string; message?: string };
+  if (x.name && (READ_ERROR_NAMES as readonly string[]).includes(x.name)) return true;
+  if (x.code && NODE_READ_CODES.includes(x.code)) return true;
+  // Chrome / Safari / Firefox wording, in case a wrapper lost the DOMException name
+  return /could not be found at the time an operation was processed|requested file could not be read|file (?:was|has been) (?:modified|changed)/i.test(x.message ?? '');
+}
+
+const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
+
+/**
+ * Run a read, retrying file-unavailable errors with backoff `delays` (one more attempt than delays). Other errors are
+ * rethrown at once; after the last attempt a FileReadError is thrown.
+ */
+export async function withReadRetry<T>(read: () => Promise<T>, delays: readonly number[] = READ_RETRY_DELAYS,
+                                       where: { start?: number; end?: number } = {}): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await read();
+    } catch (e) {
+      if (!isRawReadError(e)) throw e;
+      if (attempt >= delays.length) throw new FileReadError(e, attempt + 1, where.start, where.end);
+      await sleep(delays[attempt]);
+    }
+  }
+}
+
+// ─────────── test hook: make reads of one file fail ───────────
+
+let fault: { file: Blob; left: number } | null = null;
+
+/**
+ * Test hook: the next `failures` read attempts of `file` (Infinity = all of them: the file is gone) throw the
+ * NotFoundError Chrome raises for a file that disappeared. Other Blobs (e.g. the same file picked again) are unaffected.
+ * `null` / 0 clears it.
+ */
+export function injectReadFault(file: Blob | null, failures: number) {
+  fault = file && failures > 0 ? { file, left: failures } : null;
+}
+
+/** Called by readBytes before each attempt. */
+export function checkReadFault(file: Blob) {
+  if (!fault || fault.file !== file || fault.left <= 0) return;
+  fault.left--;
+  throw new DOMException('A requested file or directory could not be found at the time an operation was processed. (simulated, sp_readfault)', 'NotFoundError');
+}
+
 // ------------------------------------------------------------------------------------------------ byte reads
 
-/** Bytes [start, end) of a Blob. */
+/**
+ * Bytes [start, end) of a Blob. A read that fails because the file became unavailable (moved, still copying, card
+ * removed, iCloud evicted it: NotFoundError / NotReadableError / …) is retried with a short backoff and then throws a
+ * FileReadError (fileread.ts) — callers must not mistake it for a decoder or parser problem.
+ */
 export async function readBytes(file: Blob, start: number, end: number): Promise<Uint8Array> {
   const s = Math.max(0, Math.min(start, file.size));
   const e = Math.max(s, Math.min(end, file.size));
-  return new Uint8Array(await file.slice(s, e).arrayBuffer());
+  return withReadRetry(async () => {
+    checkReadFault(file);
+    return new Uint8Array(await file.slice(s, e).arrayBuffer());
+  }, undefined, { start: s, end: e });
 }
 
 export const READ_MERGE_GAP = 16 * 1024;

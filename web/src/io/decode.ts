@@ -15,13 +15,16 @@
  *  - DecoderSession + FrameStream: presentation-ordered frames over a range that survive decoder failures: the decoder
  *    is recreated — falling back to the next variant, which then sticks for the session — and decoding resumes from the
  *    last clean random-access point before the first frame still needed. Only then does it fail, with a DecodeFailure
- *    that says exactly where and why (and carries a diagnostics report).
+ *    that says exactly where and why (and carries a diagnostics report). A failure to READ the file (it was moved, the
+ *    card was removed, iCloud evicted it: a FileReadError from mp4.ts readBytes) is not a decoder problem: it never
+ *    triggers a fallback or retry here and ends at once in a DecodeFailure of kind 'file-unavailable'.
  *  - DecoderSession.preflight(): decodes the first frames with each variant until one works (run when a clip opens), so
  *    a decoder that isConfigSupported() calls "supported" but can't actually decode the clip is caught up front.
  *
  * Every VideoFrame handed out must be closed by the caller; frames still queued at close() are closed here.
  */
 import type { Mp4Track } from '../types';
+import { isReadFailure } from '../fileread';
 
 export type ReadSamples = (file: Blob, t: Mp4Track, first: number, count: number) => Promise<Uint8Array[]>;
 /** bytes [offset, offset + size) for each range (used to read the head of sync samples) */
@@ -646,7 +649,7 @@ export interface DecodeEvent {
 }
 
 export interface DecodeReport {
-  kind: 'decode' | 'stall' | 'truncated' | 'damaged' | 'unsupported' | 'no-output';
+  kind: 'decode' | 'stall' | 'truncated' | 'damaged' | 'unsupported' | 'no-output' | 'file-unavailable';
   purpose: string;
   /** failing presentation frame and its time in the clip (s), -1 when not frame-specific */
   pres: number;
@@ -997,7 +1000,8 @@ export class DecoderSession {
   readonly facts: StreamFacts;
 
   constructor(
-    readonly file: Blob,
+    /** the clip (replaced when the user picks the same file again after it became unavailable) */
+    public file: Blob,
     readonly track: Mp4Track,
     readonly index: FrameIndex,
     readonly readSamples: ReadSamples,
@@ -1054,7 +1058,7 @@ export class DecoderSession {
   /** Diagnostics for a failure at pres frame `pres` (-1: not frame-specific). */
   report(err: unknown, pres: number, purpose: string, sample = -1): DecodeReport {
     const e = err as { name?: string; message?: string };
-    const kind: DecodeReport['kind'] = err instanceof TruncatedSampleError ? 'truncated' : err instanceof DamagedSampleError ? 'damaged' : err instanceof DecoderStallError ? 'stall'
+    const kind: DecodeReport['kind'] = isReadFailure(err) ? 'file-unavailable' : err instanceof TruncatedSampleError ? 'truncated' : err instanceof DamagedSampleError ? 'damaged' : err instanceof DecoderStallError ? 'stall'
       : /no picture|came out/.test(String(e?.message)) ? 'no-output' : 'decode';
     const v = this.variant;
     return {
@@ -1083,6 +1087,12 @@ export class DecoderSession {
       .map(id => this.variants.find(v => v.id === id)?.label ?? (id === 'hw' ? 'hardware' : id === 'sw' ? 'software' : id)).join(', then ');
     const clip = describeStream(this.facts);
     let what: string;
+    if (isReadFailure(err)) {
+      // the file became unreadable (moved, card removed, iCloud evicted the local copy): not the decoder's fault
+      const c = err as { causeName?: string; causeMessage?: string };
+      const said = c.causeName ? `${c.causeName}: ${c.causeMessage}` : errText(err);
+      return new DecodeFailure(`The video file became unavailable ${where} — Stillpoint could no longer read it (it was moved or renamed, is still copying, the card was disconnected, or iCloud removed the local copy). Clip: ${clip}. Browser said: “${said}”.`, r);
+    }
     if (err instanceof TruncatedSampleError) what = `The file ends early: the video data ${where} is missing, so it looks truncated or incompletely copied. Copy the clip from the SD card again.`;
     else if (err instanceof DamagedSampleError) what = `The video data ${where} is blank or damaged, so this copy of the file looks incomplete or corrupted (a copy that didn’t finish, or a cloud-synced file that isn’t fully downloaded). Copy the clip from the SD card again.`;
     else if (err instanceof DecoderStallError) what = `The video decoder stopped responding ${where} and didn’t recover.`;
@@ -1126,6 +1136,8 @@ export class DecoderSession {
         return { ok: true, ms: Math.round(performance.now() - t0), frames: n, tried };
       } catch (e) {
         if (isAbort(e) || signal?.aborted) throw abortError();
+        // the file can't be read (moved / gone): no other decoder will do better, and it's not the decoder's fault
+        if (isReadFailure(e)) throw e instanceof DecodeFailure ? e : this.failure(e, 0, 'preflight');
         // the file itself is damaged / incomplete right at the start: no other decoder will do better
         if (e instanceof DecodeFailure && (e.report.kind === 'damaged' || e.report.kind === 'truncated')) throw e;
         const inner = e instanceof DecodeFailure ? e.report.error : { name: (e as Error)?.name, message: (e as Error)?.message ?? String(e) };
@@ -1176,6 +1188,8 @@ export class FrameStream {
     const at = this.nextPres;
     const purpose = this.o.purpose;
     if (err instanceof TruncatedSampleError || err instanceof DamagedSampleError) throw this.s.failure(err, at, purpose);
+    // the file could not be read (it became unavailable): never fall back / retry decoders for that
+    if (isReadFailure(err)) throw this.s.failure(err, at, purpose);
     // a decoder error right where the file's data goes bad (a copy that stopped mid-sample) is a file problem: say so,
     // and don't switch this session to a slower decoder for it
     const damaged = await this.damagedNear(at, fed);
@@ -1203,7 +1217,11 @@ export class FrameStream {
         if (!data[k] || data[k].length !== t.sizes[d]) return new TruncatedSampleError(d, data[k]?.length ?? 0, t.sizes[d]);
         if (!wellFormedAccessUnit(data[k], ls)) return new DamagedSampleError(d);
       }
-    } catch { /* can't tell: treat it as a decoder problem */ }
+    } catch (e) {
+      // the file can't be read any more: that's the real reason (not the decoder)
+      if (isReadFailure(e)) throw this.s.failure(e, at, this.o.purpose);
+      /* else can't tell: treat it as a decoder problem */
+    }
     return null;
   }
 

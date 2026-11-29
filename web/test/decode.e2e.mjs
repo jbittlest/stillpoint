@@ -18,7 +18,7 @@
 //   trunc-faststart   a truncated copy with the index up front: opens with an "incomplete" note, plays what's there
 //   trunc-nomoov      a truncated DJI copy (index at the end missing): friendly "looks incomplete" message
 //
-//   node test/decode.e2e.mjs [--only a,b] [--skip a,b] [--keep]
+//   node test/decode.e2e.mjs [--only a,b] [--skip a,b] [--keep] [--out DIR]
 // Outputs: ~/Library/Application Support/Stillpoint/scratch/decoder/ (truncated copies + downloads are deleted after).
 import { createServer } from 'vite';
 import { fileURLToPath } from 'node:url';
@@ -37,7 +37,7 @@ const KEEP = !!opt('keep', false);
 const O3 = join(process.env.STILLPOINT_O3_DIR ?? join(homedir(), 'Desktop/untitled folder 4'), 'DJI_0026.MP4');
 const OA4 = process.env.STILLPOINT_OA4 ?? join(homedir(), 'Desktop/DJI_20260927091931_0012_D.MP4');
 const IPHONE = join(homedir(), 'Downloads/ScreenRecording_09-12-2026 13-52-09_1.MP4');
-const OUT = join(homedir(), 'Library/Application Support/Stillpoint/scratch/decoder');
+const OUT = opt('out', join(homedir(), 'Library/Application Support/Stillpoint/scratch/decoder'));
 const DL = join(OUT, 'downloads');
 mkdirSync(DL, { recursive: true });
 

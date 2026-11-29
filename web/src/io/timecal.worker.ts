@@ -6,6 +6,7 @@
  */
 import type { Mp4Info, Telemetry } from '../types';
 import { mainVideoTrack, readSamples, videoDecoderConfig } from '../mp4';
+import { isReadFailure } from '../fileread';
 import { OrientationSeries } from '../so3';
 import { chooseWindows, defaultTimecalParams, fitOffset, gyroPredictor, KltTracker, scaleLens, type TimecalResult,
          type TimecalWindow, TIMECAL_WEB_VERSION, windowFrames, windowOfObs } from '../timecal';
@@ -88,7 +89,9 @@ export async function runTimecal(file: Blob, info: Mp4Info, tel: Telemetry,
   for (const w of windows) {
     const onGray = (k: number, g: Uint8Array) => { tracker.push(k, g); if (++done % 30 === 0) onProgress?.(done / total); };
     try { await decodeWindow(file, info, w, W, H, onGray, 'no-preference'); }
-    catch {
+    catch (e0) {
+      // the file can't be read (moved / gone): not a decoder problem, don't try another decoder
+      if (isReadFailure(e0)) return skip(`skipped: the video file could not be read (${(e0 as Error)?.message ?? e0})`);
       // a GPU decoder that fails on this stream: software (H.264; Chrome has no software HEVC)
       try { await decodeWindow(file, info, w, W, H, onGray, 'prefer-software'); }
       catch (e) { return skip(`skipped: could not decode the calibration frames (${(e as Error)?.message ?? e})`); }

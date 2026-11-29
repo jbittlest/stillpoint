@@ -5,7 +5,8 @@
  */
 import type { Telemetry } from '../types';
 import type { StabParams } from '../ui/contracts';
-import { openMp4 } from '../mp4';
+import { mainVideoTrack, openMp4 } from '../mp4';
+import { injectReadFault, isReadFailure } from '../fileread';
 import { loadTelemetry } from '../telemetry';
 import { buildPlan } from '../plan';
 import { shiftTelemetry } from '../timecal';
@@ -26,6 +27,10 @@ let clipInfo: import('../types').Mp4Info | null = null;
 /** calibrated picture offset of the current clip (s; 0 = the camera's own timing) */
 let timeOffsetS = 0;
 let timecalWorker: Worker | null = null;
+/** the calibration worker has not answered yet */
+let timecalBusy = false;
+/** the last calibration stopped because the file could not be read */
+let timecalUnreadable = false;
 let ready: Promise<void> | null = null;
 let busy = false;
 let pending: { gen: number; id: number; params: StabParams } | null = null;
@@ -48,12 +53,12 @@ async function analyze(gen: number, file: File) {
   const post = (m: Body, t: Transferable[] = []) => postFor(gen, m, t);
   tel = null;
   clipFile = file; clipInfo = null; timeOffsetS = 0;
-  timecalWorker?.terminate(); timecalWorker = null;
+  timecalWorker?.terminate(); timecalWorker = null; timecalBusy = false; timecalUnreadable = false;
   let info;
   try {
     info = await openMp4(file);
   } catch (e) {
-    post({ type: 'error', stage: 'open', message: (e as Error).message ?? String(e) });
+    post({ type: 'error', stage: 'open', message: (e as Error).message ?? String(e), unavailable: isReadFailure(e) });
     return;
   }
   post({ type: 'info', info });
@@ -69,7 +74,7 @@ async function analyze(gen: number, file: File) {
     post({ type: 'telemetry', summary: summarize(tel) });
   } catch (e) {
     console.error(e);
-    post({ type: 'error', stage: 'telemetry', message: (e as Error).message ?? String(e) });
+    post({ type: 'error', stage: 'telemetry', message: (e as Error).message ?? String(e), unavailable: isReadFailure(e) });
   }
 }
 
@@ -115,21 +120,53 @@ async function runPlans() {
   }
 }
 
+/** The same clip picked again (after it became unreadable): same video samples + duration -> read from it from now on. */
+async function refile(gen: number, file: File) {
+  const post = (m: Body) => postFor(gen, m);
+  if (ready) { try { await ready; } catch { /* analyze reports its own errors */ } }
+  let info;
+  try {
+    info = await openMp4(file);
+  } catch (e) {
+    post({ type: 'refiled', ok: false, message: (e as Error).message ?? String(e), unavailable: isReadFailure(e) });
+    return;
+  }
+  const same = (() => {
+    if (!clipInfo) return false;
+    try {
+      const a = mainVideoTrack(clipInfo), b = mainVideoTrack(info);
+      const dur = (t: typeof a) => (t.sampleCount ? t.cts[t.sampleCount - 1] - t.cts[0] : 0);
+      return a.sampleCount === b.sampleCount && Math.abs(dur(a) - dur(b)) < 1e-3 && a.width === b.width && a.height === b.height;
+    } catch { return false; }
+  })();
+  if (!same) { post({ type: 'refiled', ok: false, message: 'a different clip (its video length differs)' }); return; }
+  clipFile = file; clipInfo = info;
+  // a calibration still running on the old file, or one that stopped because the file was unreadable: run it again
+  if (timecalWorker && (timecalBusy || timecalUnreadable)) {
+    timecalWorker.terminate(); timecalWorker = null; timecalBusy = false; timecalUnreadable = false;
+    void startTimecal(gen);
+  }
+  post({ type: 'refiled', ok: true, info });
+}
+
 /** timing self-calibration in its own worker (decoding + tracking must not hold up re-plans) */
 async function startTimecal(gen: number) {
   if (ready) await ready;
   if (gen !== curGen || !tel || !clipFile || !clipInfo || timecalWorker) return;
   const w = timecalWorker = new Worker(new URL('./timecal.worker.ts', import.meta.url), { type: 'module', name: 'stillpoint-timecal' });
+  timecalBusy = true;
   w.onmessage = (ev: MessageEvent<TimecalOut>) => {
     const m = ev.data;
     if (m.type === 'progress') { postFor(gen, { type: 'progress', stage: 'timecal', f: m.f }); return; }
     w.terminate();
+    if (timecalWorker === w) { timecalBusy = false; timecalUnreadable = /could not be read/.test(m.result.status); }
     if (gen !== curGen) return;
     if (m.result.applied) timeOffsetS = m.result.offsetS;
     postFor(gen, { type: 'timecal', result: m.result });
   };
   w.onerror = e => {
     w.terminate();
+    if (timecalWorker === w) timecalBusy = false;
     postFor(gen, { type: 'timecal', result: { version: 1, status: `failed: ${e.message || 'worker error'}`, applied: false, offsetS: 0, reasons: [] } });
   };
   w.postMessage({ file: clipFile, info: clipInfo, tel });
@@ -142,6 +179,10 @@ self.onmessage = (ev: MessageEvent<AnalysisIn>) => {
     ready = analyze(m.gen, m.file);
   } else if (m.type === 'timecal') {
     void startTimecal(m.gen);
+  } else if (m.type === 'refile') {
+    if (m.gen === curGen) void refile(m.gen, m.file);
+  } else if (m.type === 'read-fault') {
+    injectReadFault(clipFile, m.failures);
   } else if (m.type === 'plan') {
     pending = { gen: m.gen, id: m.id, params: m.params };
     void runPlans();

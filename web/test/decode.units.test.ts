@@ -14,6 +14,7 @@ import {
   trimTrack, wellFormedAccessUnit, type RapKind,
 } from '../src/io/decode';
 import { openMp4, mainVideoTrack, readRanges, readSamples } from '../src/mp4';
+import { READ_RETRY_DELAYS } from '../src/fileread';
 import type { Mp4Track } from '../src/types';
 
 // ───────── helpers ─────────
@@ -450,6 +451,96 @@ async function census(path: string) {
 }
 
 const codecFamilyOf = (t: Mp4Track) => (/^(hvc1|hev1)/.test(t.codecString ?? '') ? 'hevc' : 'h264');
+
+// ───────── the file becomes unreadable (moved / card removed / iCloud evicted it) ─────────
+
+describe('file read failures are not decoder failures (mock decoder)', () => {
+  const N = 100;
+  const fps = 60000 / 1001;
+  const t = track(Array.from({ length: N }, (_, i) => i / fps), Array.from({ length: N }, (_, i) => (i % 30 === 0 ? 1 : 0)));
+  const limits = decodeLimits(false);
+  /** an in-memory clip whose reads at/after byte `goneFrom` throw NotFoundError: `times` attempts (Infinity = gone) */
+  const flakyBlob = (goneFrom: number, times: number) => {
+    const bytes = new Uint8Array(1000 + N * 1000);
+    for (let i = 0; i < N; i++) { const o = 1000 + i * 1000, len = 996; bytes.set([len >>> 24, (len >>> 16) & 255, (len >>> 8) & 255, len & 255, 0x65], o); bytes.fill(0x11, o + 5, o + 1000); }
+    const st = { left: times, attempts: 0 };
+    const mk = (a: number, b: number): any => ({
+      size: b - a,
+      async arrayBuffer() {
+        if (b > goneFrom && st.left > 0) { st.left--; st.attempts++; throw new DOMException('A requested file or directory could not be found at the time an operation was processed.', 'NotFoundError'); }
+        return bytes.slice(a, b).buffer;
+      },
+      slice(x = 0, y = b - a) { return mk(a + x, Math.min(b, a + y)); },
+    });
+    return { blob: mk(0, bytes.length) as Blob, st };
+  };
+  const mkSession = (blob: Blob, ids = ['hw', 'auto', 'sw']) =>
+    new DecoderSession(blob, t, new FrameIndex(t), readSamples, decoderVariants(t).filter(v => ids.includes(v.id)), { limits, stallMs: 4000, preflightStallMs: 2000 });
+  const drain = async (s: DecoderSession, purpose: 'export' | 'playback' = 'export') => {
+    const st = s.frames(0, N - 1, { purpose, gaps: purpose === 'export' ? 'fail' : 'skip', ...limits.export });
+    const got: number[] = [];
+    try { for (;;) { const r = await st.next(); if (!r) break; got.push(r.pres); r.frame.close(); } } finally { st.close(); }
+    return got;
+  };
+  const savedDelays = READ_RETRY_DELAYS.slice();
+  beforeEach(() => {
+    G.VideoDecoder = MockDecoder; G.EncodedVideoChunk = MockChunk;
+    created = []; firstChunks = []; behaviour = () => 'ok';
+    READ_RETRY_DELAYS.splice(0, READ_RETRY_DELAYS.length, 2, 4, 8); // fast backoff for tests
+  });
+  afterEach(() => {
+    G.VideoDecoder = saved.VideoDecoder; G.EncodedVideoChunk = saved.EncodedVideoChunk;
+    READ_RETRY_DELAYS.splice(0, READ_RETRY_DELAYS.length, ...savedDelays);
+  });
+
+  for (const purpose of ['export', 'playback'] as const) {
+    it(`${purpose}: the file disappears at frame ~60 -> 'file-unavailable' failure, no decoder fallback`, async () => {
+      const { blob, st } = flakyBlob(1000 + 60 * 1000, Infinity);
+      const s = mkSession(blob);
+      const switched: string[] = [];
+      s.onSwitch = (a, b) => switched.push(`${a.id}->${b.id}`);
+      let err: unknown;
+      try { await drain(s, purpose); } catch (e) { err = e; }
+      expect(err).toBeInstanceOf(DecodeFailure);
+      const f = err as DecodeFailure;
+      expect(f.report.kind).toBe('file-unavailable');
+      expect(f.message).toMatch(/became unavailable/);
+      expect(f.message).toMatch(/NotFoundError/);
+      expect(f.message).not.toMatch(/decoder failed/);
+      expect(switched).toEqual([]);
+      expect(s.variant.id).toBe('hw');
+      expect(created.length).toBe(1); // one decoder: never re-created with another config
+      expect(f.report.history.filter(h => h.kind === 'switch' || h.kind === 'retry')).toEqual([]);
+      expect(st.attempts).toBeGreaterThanOrEqual(4); // the read was retried before giving up
+    });
+  }
+
+  it('a transient read failure (2 attempts) is retried and every frame is delivered', async () => {
+    const { blob, st } = flakyBlob(1000 + 40 * 1000, 2);
+    const s = mkSession(blob);
+    expect(await drain(s)).toEqual(Array.from({ length: N }, (_, i) => i));
+    expect(st.attempts).toBe(2);
+    expect(created.length).toBe(1);
+    expect(s.history).toEqual([]);
+  });
+
+  it('pre-flight on a file that is gone fails at once as file-unavailable, trying no other decoder', async () => {
+    const { blob } = flakyBlob(0, Infinity);
+    const s = mkSession(blob);
+    await expect(s.preflight()).rejects.toMatchObject({ report: { kind: 'file-unavailable' } });
+    expect(created.length).toBe(1);
+    expect(s.history.filter(h => h.kind === 'preflight-fail')).toEqual([]);
+  });
+
+  it('report() and failure() classify a raw FileReadError / NotFoundError as file-unavailable', async () => {
+    const s = mkSession(flakyBlob(0, 0).blob);
+    expect(s.report(new DOMException('x', 'NotFoundError'), 5, 'preview').kind).toBe('file-unavailable');
+    expect(s.report(new DOMException('Decoding error.', 'EncodingError'), 5, 'preview').kind).toBe('decode');
+    const f = s.failure(new DOMException('gone', 'NotReadableError'), 5, 'preview');
+    expect(f.report.kind).toBe('file-unavailable');
+    expect(f.message).not.toMatch(/Decoder:/);
+  });
+});
 
 describe('real clips: what the cameras actually use', () => {
   it.skipIf(!existsSync(O3))('DJI O3 H.264 High 5.2: every sync sample is an IDR', async () => {

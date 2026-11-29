@@ -22,6 +22,7 @@
  * cache, dbgi EIS attitudes (diagnostic extras) are not decoded, accelerometer/cam_quat extras are omitted.
  */
 import type { Lens, Mp4Info, Mp4Track, Telemetry } from './types';
+import { isReadFailure } from './fileread';
 import { findTrack, mainVideoTrack, openMp4, presentationTimes, readRanges, readSamplesAt, trackFps } from './mp4';
 import { type ClipMeta, EIS_STATUS, frameTs, headerEisBaked, parseClipMeta, parseDbgiAc203, parseDjmd, pb,
          productFlags } from './dji';
@@ -407,7 +408,7 @@ export async function loadTelemetry(file: Blob, info: Mp4Info, onProgress?: (f: 
       const d0 = pb((await readSamplesAt(file, djmd, [0]))[0]);
       const h = d0.get(1);
       if (h && h[0].b) hdr = parseClipMeta(h[0].b);
-    } catch { /* decided after the parse */ }
+    } catch (e) { if (isReadFailure(e)) throw e; /* else decided after the parse */ }
     if (!hdr || productFlags(hdr)[1]) dbgiIdx = sparseFrames(mDbgi);
   }
   throwIfAborted(signal);

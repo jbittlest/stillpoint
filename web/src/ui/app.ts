@@ -121,6 +121,10 @@ export interface DebugHook {
   exportPlan?: { width?: number; height?: number; fps: number; frames: number; seconds: number; bitrate: number; audio: boolean; blur: boolean };
   /** the settings of the last export started */
   exportSettings?: import('../io/protocol').ExportSettings;
+  /** the error card is the "file became unavailable" one (offers to choose the file again) */
+  fileUnavailable?: boolean;
+  /** times the same file was picked again and the session carried on with it */
+  refiled?: number;
 }
 
 export class App {
@@ -152,6 +156,10 @@ export class App {
   private downloadUrl: string | null = null;
   private aspect = 16 / 9;
   private errorDetails: ErrorDetails | null = null;
+  /** the same clip, picked again after it became unreadable, waiting for the workers to confirm it */
+  private refilePending: File | null = null;
+  /** the file became unavailable during an export (after picking it again, the export starts over) */
+  private goneDuringExport = false;
   private uaData: Record<string, unknown> | null = null;
   readonly debug: DebugHook = { view: 'boot', planReady: false, exportState: 'idle', events: [] };
 
@@ -164,6 +172,11 @@ export class App {
       const c = this.clip; if (!c) return;
       c.inP = Math.max(0, Math.min(c.frames - 2, a)); c.outP = Math.max(c.inP + 1, Math.min(c.frames - 1, b));
       this.renderTimeline(); this.renderExportFacts();
+    };
+    // test hook: the next N reads of the open clip fail with NotFoundError in both workers (Infinity = the file is gone)
+    (window as any).__sp_readfault = (n: number) => {
+      this.postEngine({ type: 'read-fault', failures: n });
+      this.postAnalysis({ type: 'read-fault', failures: n });
     };
     window.addEventListener('beforeunload', e => { if (this.exporting) { e.preventDefault(); e.returnValue = ''; } });
     void this.loadUaData();
@@ -266,9 +279,35 @@ export class App {
         if (m.result.applied) this.requestPlan(true);
         break;
       }
+      case 'refiled': {
+        const f = this.refilePending;
+        if (!f) return;
+        this.refilePending = null;
+        this.log(`refile analysis ok=${m.ok} ${m.message ?? ''}`);
+        if (!m.ok) {
+          this.status(null);
+          if (m.unavailable) { this.fail(`Still can’t read the file: ${m.message}`, { kind: 'file-unavailable', stage: 'refile', purpose: this.goneDuringExport ? 'export' : 'refile', pres: -1, timeS: -1, error: { name: 'FileReadError', message: m.message ?? '' } }); return; }
+          this.toast(`That isn’t the same clip (${m.message}) — opening it as a new one.`);
+          this.openFile(f);
+          return;
+        }
+        c.file = f;
+        if (m.info) {
+          c.info = m.info;
+          c.video = m.info.tracks.find(t => t.kind === 'video' && !!t.codecString && (t.width ?? 0) >= 320) ?? m.info.tracks.find(t => t.kind === 'video');
+          c.audio = m.info.tracks.find(t => t.kind === 'audio' && t.sampleCount > 0);
+          this.postEngine({ type: 'refile', file: f, info: m.info });
+        }
+        break;
+      }
       case 'error':
         this.log(`analysis error ${m.stage}: ${m.message}`);
-        if (m.stage === 'open') {
+        if (m.unavailable && (m.stage === 'open' || m.stage === 'telemetry')) {
+          // the file became unreadable while reading the gyro: not "no gyro data" — offer to choose it again
+          this.status(null);
+          this.fail(`Couldn’t read this file: ${m.message}`, { kind: 'file-unavailable', stage: `analysis-${m.stage}`, purpose: m.stage, pres: -1, timeS: -1, error: { name: 'FileReadError', message: m.message } });
+        }
+        else if (m.stage === 'open') {
           // DJI cameras write the file's index (moov) last: a copy that stopped early has none
           const incomplete = /no moov|truncat|unexpected end|beyond the end/i.test(m.message);
           this.fail(incomplete
@@ -387,6 +426,7 @@ export class App {
         break;
       case 'export-error':
         this.log(`export error: ${m.message}`);
+        if (!m.cancelled && m.details?.kind === 'file-unavailable') this.goneDuringExport = true;
         this.exporting = false;
         this.releaseWakeLock();
         document.title = 'Stillpoint — stabilize DJI footage in your browser';
@@ -396,6 +436,19 @@ export class App {
         this.lockControls(false);
         this.updateExportButton();
         break;
+      case 'refiled': {
+        if (!this.clip) return;
+        this.log(`refiled ok=${m.ok}`);
+        this.status(null);
+        this.debug.refiled = (this.debug.refiled ?? 0) + 1;
+        this.debug.error = undefined; this.debug.errorDetails = undefined; this.errorDetails = null; this.debug.fileUnavailable = false;
+        if (this.debug.exportState === 'error') this.debug.exportState = 'idle';
+        this.showCard('export');
+        this.updateExportButton();
+        this.toast(this.goneDuringExport ? 'Found it — press Stabilize to export again (it starts over from the beginning).' : 'Found it — carrying on where you left off.');
+        this.goneDuringExport = false;
+        break;
+      }
       case 'error':
         this.log(`engine error: ${m.message}`);
         this.seekDone();
@@ -470,6 +523,7 @@ export class App {
     this.debug.exportState = 'idle';
     this.debug.result = undefined; this.debug.error = undefined; this.debug.progress = undefined;
     this.debug.decoder = undefined; this.debug.errorDetails = undefined; this.errorDetails = null;
+    this.debug.fileUnavailable = false; this.refilePending = null; this.goneDuringExport = false;
     this.playing = false;
     $('clip-name').textContent = file.name;
     $('clip-meta').innerHTML = '';
@@ -646,15 +700,50 @@ export class App {
     this.debug.error = msg;
     this.errorDetails = details ?? null;
     this.debug.errorDetails = details;
+    const gone = details?.kind === 'file-unavailable';
+    this.debug.fileUnavailable = gone;
+    if (gone && details?.purpose === 'export') this.goneDuringExport = true;
     this.log('fail: ' + msg);
     if (this.debug.view !== 'work') { this.toast(msg); return; }
     this.ensureErrorExtras();
-    $('error-text').textContent = msg;
+    const card = $('card-error');
+    card.classList.toggle('is-file-gone', gone);
+    card.querySelector<HTMLElement>('.card-label')!.textContent = gone ? 'The video file isn’t available' : 'Something went wrong';
+    $('error-text').textContent = gone ? this.fileGoneText(details!) : msg;
+    ($('btn-error-repick') as HTMLButtonElement).hidden = !gone;
     const copy = $('btn-error-copy') as HTMLButtonElement;
     copy.hidden = !details;
     copy.textContent = 'Copy details';
     $('error-details-pre').hidden = true;
     this.showCard('error');
+  }
+
+  /** The friendly explanation when the clip could no longer be read (it is not a decoder problem). */
+  private fileGoneText(d: ErrorDetails): string {
+    const name = this.clip?.file.name ?? 'the clip';
+    const t = typeof d.timeS === 'number' && d.timeS >= 0 ? ` (at ${fmtTime(d.timeS)})` : '';
+    const after = this.goneDuringExport || d.purpose === 'export'
+      ? 'The export will start again from the beginning.'
+      : 'Your settings and place in the clip are kept.';
+    return `Stillpoint lost access to “${name}” while reading it${t}. The file was moved or renamed, is still copying, its SD card was disconnected, or iCloud removed the local copy to save space. `
+      + `Keep the clip somewhere local, like your Movies folder, then choose it again. ${after}`;
+  }
+
+  /** The same clip picked again after it became unreadable: carry on with it (or open it afresh if it differs). */
+  repick(file: File) {
+    const c = this.clip;
+    this.log(`repick ${file.name} ${file.size}`);
+    if (!c) { this.openFile(file); return; }
+    if (file.name !== c.file.name || file.size !== c.file.size) {
+      this.toast(`“${file.name}” isn’t the same file as “${c.file.name}” (${file.name !== c.file.name ? 'different name' : 'different size'}) — opening it as a new clip.`);
+      this.openFile(file);
+      return;
+    }
+    // never got as far as a decoder + gyro: open it again from scratch (the stabilization settings stay)
+    if (!c.info || !c.frames || !c.tel || c.decodeError) { this.openFile(file); return; }
+    this.refilePending = file;
+    this.status('Checking the file…', 0);
+    this.postAnalysis({ type: 'refile', gen: this.gen, file });
   }
 
   /** "Copy details" + a fallback text box in the error card (built here so the page markup stays unchanged). */
@@ -671,9 +760,24 @@ export class App {
     copy.textContent = 'Copy details';
     copy.title = 'Copies technical details (browser, graphics card, clip format, the decoder’s error) to send to whoever helps you';
     copy.hidden = true;
+    // "Choose the file again": shown when the clip became unreadable (moved / card removed / iCloud evicted it)
+    const repick = document.createElement('button');
+    repick.type = 'button';
+    repick.id = 'btn-error-repick';
+    repick.className = 'btn btn-primary btn-block';
+    repick.textContent = 'Choose the file again';
+    repick.hidden = true;
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.id = 'file-repick';
+    input.accept = ($('file-input') as HTMLInputElement).accept;
+    input.hidden = true;
+    input.addEventListener('change', () => { const f = input.files?.[0]; input.value = ''; if (f) this.repick(f); });
+    repick.addEventListener('click', () => input.click());
     ok.replaceWith(row);
     ok.classList.remove('btn-block');
     row.append(copy, ok);
+    row.before(repick, input);
     const pre = document.createElement('pre');
     pre.id = 'error-details-pre';
     pre.className = 'error-details';

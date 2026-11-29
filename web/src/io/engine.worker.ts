@@ -11,10 +11,13 @@
  *  - a pre-flight test decode when a clip opens picks a decoder config that actually works (hardware -> software for
  *    H.264), or explains up front why this computer can't play the clip;
  *  - playback, scrubbing and export recover from decoder errors (fallback + restart at the last clean random-access
- *    point) and otherwise fail with a precise message plus diagnostics the UI can copy.
+ *    point) and otherwise fail with a precise message plus diagnostics the UI can copy;
+ *  - a file that can no longer be READ (moved, card removed, iCloud evicted it) is reported as such (DecodeFailure kind
+ *    'file-unavailable'), never as a decoder failure; 'refile' swaps in the same file picked again and carries on.
  */
 import type { Mp4Info, Mp4Track, Plan } from '../types';
 import { readRanges, readSamples } from '../mp4';
+import { injectReadFault, isReadFailure } from '../fileread';
 import { Warper } from '../gpu/warp';
 import { blendTransferFor } from '../gpu/blend';
 import { outputGeometry, rescalePlan } from '../plan';
@@ -158,6 +161,15 @@ function redrawHeld() {
 
 // ─────────── errors ───────────
 
+/** A raw read failure (FileReadError) as a DecodeFailure of kind 'file-unavailable'; anything else unchanged. */
+function asFailure(e: unknown, purpose: string): unknown {
+  if (e instanceof DecodeFailure || !isReadFailure(e)) return e;
+  if (session) return session.failure(e, -1, purpose);
+  const c = e as { causeName?: string; causeMessage?: string };
+  return new DecodeFailure(`The video file became unavailable — Stillpoint could no longer read it. Browser said: “${c.causeName ? `${c.causeName}: ${c.causeMessage}` : errText(e)}”.`,
+    { kind: 'file-unavailable', purpose, pres: -1, timeS: -1, sample: -1, error: { name: (e as Error).name, message: errText(e) } } as unknown as import('./decode').DecodeReport);
+}
+
 function detailsOf(e: unknown, purpose: string): ErrorDetails {
   if (e instanceof DecodeFailure) return { ...e.report };
   if (session) return { ...session.report(e, -1, purpose) };
@@ -166,6 +178,7 @@ function detailsOf(e: unknown, purpose: string): ErrorDetails {
 
 /** A decode problem during scrubbing / playback: a precise message + diagnostics (the UI shows "Copy details"). */
 function postDecodeError(prefix: string, e: unknown, purpose: string) {
+  e = asFailure(e, purpose);
   post({ type: 'error', message: `${prefix}: ${e instanceof DecodeFailure ? e.message : errText(e)}`, details: detailsOf(e, purpose) });
 }
 
@@ -250,7 +263,10 @@ async function open(m: Extract<EngineIn, { type: 'open' }>) {
     try {
       const f = file;
       idx.applyRapKinds(await classifySyncSamples(v, (o, s) => readRanges(f, o, s, { concurrency: 16 })));
-    } catch (e) { console.warn('[stillpoint] keyframe scan failed', e); }
+    } catch (e) {
+      if (isReadFailure(e)) throw e;
+      console.warn('[stillpoint] keyframe scan failed', e);
+    }
     const sup = await supportedVariants(v);
     if (!sup.variants.length) {
       post({ type: 'open-error', message: cannotDecodeMessage(facts, 'unsupported'), details: { kind: 'unsupported', stream: { ...facts, description: describeStream(facts), samples: v.sampleCount, fileBytes: file.size }, rejected: sup.rejected, rap: idx.rapCensus } });
@@ -275,6 +291,7 @@ async function open(m: Extract<EngineIn, { type: 'open' }>) {
     });
     ok = true;
   } catch (e) {
+    e = asFailure(e, 'open');
     if (!isAbort(e)) post({ type: 'open-error', message: e instanceof DecodeFailure ? e.message : 'Couldn’t open this clip for decoding: ' + errText(e), details: detailsOf(e, 'open') });
   } finally {
     release();
@@ -476,7 +493,9 @@ async function runExport(s: ExportSettings) {
       previewEveryMs: 200,
     });
     post({ type: 'export-done', result });
-  } catch (e) {
+  } catch (e0) {
+    // a read failure (e.g. the audio track's bytes) is the file going away, not an export bug
+    const e = asFailure(e0, 'export');
     const cancelled = isAbort(e) || ctl.signal.aborted;
     if (!cancelled) console.error(e);
     const decodeFail = e instanceof DecodeFailure;
@@ -492,6 +511,28 @@ async function runExport(s: ExportSettings) {
     for (const w of retired.splice(0)) if (w !== warper) w.destroy();
     if (lastPres >= 0) void seek(lastPres);
   }
+}
+
+// ─────────── the same file, picked again ───────────
+
+/**
+ * The user picked the clip again after it became unavailable (the UI checked name + size, the analysis worker checked
+ * the sample table): read from the new File from now on, keep the session (decoder choice), plan and warpers, and show
+ * the held frame again.
+ */
+async function refile(m: Extract<EngineIn, { type: 'refile' }>) {
+  stopPlayback();
+  seekCtl?.abort();
+  const release = await acquireDecoder();
+  try {
+    file = m.file;
+    info = m.info;
+    if (session) session.file = m.file;
+  } finally {
+    release();
+  }
+  post({ type: 'refiled', ok: !!session });
+  if (session && heldPres >= 0 && !exporting) void seek(heldPres);
 }
 
 // ─────────── dispatch ───────────
@@ -520,5 +561,8 @@ scope.onmessage = (ev: MessageEvent<EngineIn>) => {
       break;
     case 'export': void runExport(m.settings); break;
     case 'cancel': exporting?.abort(); break;
+    case 'refile': serial(() => refile(m)); break;
+    // test hook (window.__sp_readfault): the next N reads of the open clip fail with NotFoundError (Infinity = gone)
+    case 'read-fault': injectReadFault(file, m.failures); break;
   }
 };

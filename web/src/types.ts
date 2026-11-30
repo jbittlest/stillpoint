@@ -119,7 +119,7 @@ export interface Plan {
 // Functions: outputGeometry + buildPlan(params.output) in plan.ts, buildSchedule in retime.ts.
 
 /** Output aspect ratio: 'source' keeps the source's ratio (even-rounded). */
-export type AspectChoice = 'source' | '16:9' | '4:3' | '1:1' | '9:16';
+export type AspectChoice = 'source' | '16:9' | '4:3' | '1:1' | '4:5' | '9:16';
 
 /** Output size preset: 'NNNNp' sets the SHORT side (height of landscape/square outputs, width of 9:16), '2.7k' the
  *  LONG side (2704 -> 2704x1520 at 16:9), 'source' the largest rectangle of the aspect inside the source,

@@ -76,3 +76,29 @@ export function doneAudioNote(r: { sourceAudio?: boolean; audioDropped?: boolean
   if (r.sourceAudio && r.audioPackets === 0) return 'sound not copied';
   return '';
 }
+
+/**
+ * Export file name, as the Mac app names its exports (Models.swift): `<clip>_stillpoint` plus what differs from the
+ * source — `_<W>x<H>` for another size / aspect, `_<N>fps` (or `_slowmo<N>`) for another frame rate, `_lut` for a
+ * colour LUT. With the default options it is `<clip>_stillpoint.mp4`, as before.
+ */
+export function exportFileName(clipName: string, o: {
+  resized?: boolean; width?: number; height?: number; outFps?: number; srcFps?: number; slowmo?: boolean; lut?: boolean;
+}): string {
+  let stem = clipName.replace(/\.[^.]+$/, '') + '_stillpoint';
+  if (o.resized && o.width && o.height) stem += `_${o.width}x${o.height}`;
+  if (o.outFps && o.srcFps && Math.abs(o.outFps - o.srcFps) > 0.01) {
+    const f = Math.abs(o.outFps - Math.round(o.outFps)) < 0.01 ? Math.round(o.outFps).toFixed(0) : o.outFps.toFixed(2);
+    stem += o.slowmo ? `_slowmo${Math.round(o.outFps)}` : `_${f}fps`;
+  }
+  if (o.lut) stem += '_lut';
+  return stem + '.mp4';
+}
+
+/** `name` made unique against `taken` (case-insensitive): "x.mp4" -> "x 2.mp4", "x 3.mp4", … (as the Mac app). */
+export function uniqueName(name: string, taken: Iterable<string>): string {
+  const t = new Set(Array.from(taken, s => s.toLowerCase()));
+  if (!t.has(name.toLowerCase())) return name;
+  const m = name.match(/^(.*?)(\.[^.]*)?$/)!;
+  for (let k = 2; ; k++) { const c = `${m[1]} ${k}${m[2] ?? ''}`; if (!t.has(c.toLowerCase())) return c; }
+}

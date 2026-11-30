@@ -51,6 +51,7 @@
  */
 import type { Plan } from '../types';
 import { compositeRowsInto } from '../fill';
+import { packLut, type CubeLut } from '../lut';
 import WGSL from './warp.wgsl?raw';
 
 export type WarpKernel = 'lanczos3' | 'catmullrom' | 'bilinear';
@@ -83,6 +84,8 @@ export interface WarperOptions {
    *  source pixel per slot (~25 MB at 3840x2160), slots = fillSlots (default 2 x plan.fill.maxOffset + 2). */
   fill?: boolean;
   fillSlots?: number;
+  /** 3D colour LUT applied to every source pixel before the warp (src/lut.ts; null/undefined = none). setLut() swaps it. */
+  lut?: CubeLut | null;
 }
 
 /** What the fill renderer did (Warper.fillStats). */
@@ -273,6 +276,7 @@ async function buildPipes(device: GPUDevice, constants: Record<string, number>, 
     { binding: 4, visibility: C, storageTexture: { access: 'write-only', format: 'r32float' } },
     { binding: 5, visibility: C, storageTexture: { access: 'write-only', format: 'rg32float' } },
     { binding: 6, visibility: C, storageTexture: { access: 'write-only', format: 'r32uint' } },
+    { binding: 40, visibility: C, buffer: { type: 'read-only-storage' } },
   ] });
   const bglWarp = device.createBindGroupLayout({ label: 'sp.bgl.warp', entries: [
     { binding: 0, visibility: C, buffer: { type: 'uniform' } },
@@ -456,6 +460,9 @@ export class Warper {
   private cls: ColorClass;
   private readonly partials: GPUBuffer;
   private readonly dummyBuf: GPUBuffer;
+  /** colour LUT table (packLut; header only = off) */
+  private lutBuf: GPUBuffer;
+  private lutRef: CubeLut | null = null;
   private readonly sampler: GPUSampler;
   private readonly dummyOut: GPUTexture;
   private readonly forceMode: number;
@@ -497,6 +504,7 @@ export class Warper {
     this.cls = this.colorClass('-|-', null);
     this.partials = device.createBuffer({ label: 'sp.partials', size: CALIB_X * CALIB_Y * 12 * 4, usage: U.STORAGE });
     this.dummyBuf = device.createBuffer({ label: 'sp.dummy', size: 16, usage: U.STORAGE });
+    this.lutBuf = this.makeLutBuf(opts.lut ?? null);
     this.sampler = device.createSampler({ magFilter: 'nearest', minFilter: 'nearest', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
     const T = GPUTextureUsage;
     const tex = (w: number, h: number, format: GPUTextureFormat, label: string) =>
@@ -529,6 +537,29 @@ export class Warper {
     if (!this.fill) return;
     const d = this.plan.fill?.maxOffset ?? 0;
     this.fill.cap = Math.max(2, this.fillSlotsOpt ?? 2 * d + 2);
+  }
+
+  private makeLutBuf(lut: CubeLut | null): GPUBuffer {
+    const data = packLut(lut);
+    if (data.byteLength > this.device.limits.maxStorageBufferBindingSize) throw new Error(`LUT too large for this GPU (${lut?.size}³)`);
+    const b = this.device.createBuffer({ label: 'sp.lut', size: data.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    this.device.queue.writeBuffer(b, 0, data);
+    this.lutRef = lut;
+    return b;
+  }
+
+  /** The colour LUT in use (null = none). */
+  get lut(): CubeLut | null { return this.lutRef; }
+
+  /** Swap the colour LUT (null = none). Takes effect from the next converted frame (fill slots already ingested keep
+   *  the grade they were converted with: call before rendering). */
+  setLut(lut: CubeLut | null): void {
+    if (lut === this.lutRef || this.destroyed) return;
+    const old = this.lutBuf;
+    this.lutBuf = this.makeLutBuf(lut);
+    old.destroy();
+    this.inter.last = null;
+    if (this.fill) { for (const [r, sl] of [...this.fill.slots]) { this.fill.slots.delete(r); this.fill.pool.push(sl); } }
   }
 
   /** Full-frame fill on (WarperOptions.fill). */
@@ -750,7 +781,7 @@ export class Warper {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
-    for (const b of [this.params, this.rows, this.partials, this.dummyBuf, this.qbuf]) b?.destroy();
+    for (const b of [this.params, this.rows, this.partials, this.dummyBuf, this.lutBuf, this.qbuf]) b?.destroy();
     for (const c of this.classes.values()) c.buf.destroy();
     this.classes.clear();
     this.qset?.destroy();
@@ -922,6 +953,7 @@ export class Warper {
       { binding: 4, resource: this.views.Y },
       { binding: 5, resource: this.views.CH },
       { binding: 6, resource: this.views.CF },
+      { binding: 40, resource: { buffer: this.lutBuf } },
     ] });
     let target: GPUTexture;
     let canvasTex: GPUTexture | null = null;
@@ -997,6 +1029,7 @@ export class Warper {
       { binding: 4, resource: this.views.Y },
       { binding: 5, resource: this.views.CH },
       { binding: 6, resource: this.views.CF },
+      { binding: 40, resource: { buffer: this.lutBuf } },
     ] });
     const cp = enc.beginComputePass({ label: 'sp.convert' });
     cp.setBindGroup(0, cbg);

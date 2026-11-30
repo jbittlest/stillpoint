@@ -33,7 +33,12 @@ export interface StabParams {
   fovDeg?: number;
   /** source area fraction used by the output at identity, default ~0.60 */
   footprint?: number;
+  /** horizon lock v2 (smooth.ts; needs the camera's gravity estimate) */
   horizonLock?: boolean;
+  /** horizon lock strength 0..1 (default 1): the fraction of the bank beyond rollLimitDeg that is removed */
+  horizonStrength?: number;
+  /** bank up to this many degrees is kept (natural FPV feel); 0 = fully level (default) */
+  rollLimitDeg?: number;
   /** output frame size / aspect (outputGeometry); default = the source size (even-rounded). `fovDeg` is the OUTPUT's
    *  horizontal FOV; `footprint` is relative to the largest rectangle of the output aspect inside the source (so the
    *  default 0.60 means the same crop tightness for every aspect); `outFx` is in output px. */
@@ -51,6 +56,8 @@ export interface StabParams {
    *  up to `overscan` x the source's short side where neighbouring frames saw the scene (default FILL_OVERSCAN_ON =
    *  0.06), and the plan carries the fill sources the renderer pulls those pixels from. false/undefined = off */
   fill?: boolean | { overscan?: number; params?: Partial<FillParams> };
+  /** gyro health: plan from the attitude with its false gyro bursts repaired (gyrohealth.ts; analysis worker) */
+  gyroRepair?: boolean;
   /** vision second pass ("Max smoothness"): the analysis worker builds the plan from the camera path corrected by
    *  the vision fold (vision/fold.ts) when one is ready for the clip; buildPlan itself ignores it */
   vision?: boolean;
@@ -212,7 +219,7 @@ function gravityPerFrame(tel: Telemetry, ser: OrientationSeries): Float64Array |
 // ================================================================================================= output geometry
 
 const ASPECTS: Record<Exclude<AspectChoice, 'source'>, [number, number]> = {
-  '16:9': [16, 9], '4:3': [4, 3], '1:1': [1, 1], '9:16': [9, 16],
+  '16:9': [16, 9], '4:3': [4, 3], '1:1': [1, 1], '4:5': [4, 5], '9:16': [9, 16],
 };
 /** short side (px) of the 'NNNNp' presets; '2.7k' is a LONG side */
 const SHORT_SIDE: Record<string, number> = { '1440p': 1440, '1080p': 1080, '720p': 720 };
@@ -361,7 +368,7 @@ export function buildPlan(tel: Telemetry, p: StabParams, onProgress?: (f: number
   }
   const res = optimizePath(prob, {
     smoothness: p.smoothness ?? 1, fx0: fx0Ref, fxMax: fx0Ref * maxZoom, allowZoom: maxZoom > 1,
-    horizonLock: !!p.horizonLock, onProgress: prog(0.2, fillOpt ? 0.9 : 0.97), log: p.log,
+    horizonLock: !!p.horizonLock, horizonStrength: p.horizonStrength ?? 1, rollLimitDeg: p.rollLimitDeg ?? 0, onProgress: prog(0.2, fillOpt ? 0.9 : 0.97), log: p.log,
     ...(cropExtend ? { cropExtend, cropExtendN: nAlong } : {}), ...(p.smooth ?? {}),
   });
   timings.path = (now() - t) / 1000;

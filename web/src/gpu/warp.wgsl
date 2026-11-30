@@ -97,6 +97,10 @@ override GATHER: bool = true;     // float intermediates: textureGather quads (e
 @group(0) @binding(20) var hC: texture_2d<f32>;
 @group(0) @binding(21) var ssYw: texture_storage_2d<r32float, write>;
 @group(0) @binding(22) var ssCw: texture_storage_2d<rg32float, write>;
+// 3D colour LUT (src/lut.ts packLut): [N, domain min RGB, domain max RGB, 0, N³ RGB triples red fastest]; N < 2 = off.
+// Applied in convert to the camera R'G'B' of every source pixel, so warp / fill / downscale / blend all see graded
+// pixels (like post.metal pp_lut: manual trilinear, identical to lut.ts lutApply).
+@group(0) @binding(40) var<storage, read> LUT: array<f32>;
 
 const PI: f32 = 3.14159265358979;
 const HALF_PI: f32 = 1.57079632679490;
@@ -324,6 +328,26 @@ fn inv_transfer(e: vec3f, tr: u32) -> vec3f {
   if (tr == 0u) { return e; }
   return vec3f(t_enc(srgb_dec(e.x), tr), t_enc(srgb_dec(e.y), tr), t_enc(srgb_dec(e.z), tr));
 }
+fn lut_at(i: vec3i, n: i32) -> vec3f {
+  let o = 8 + 3 * (i.x + n * (i.y + n * i.z));
+  return vec3f(LUT[o], LUT[o + 1], LUT[o + 2]);
+}
+fn apply_lut(x: vec3f) -> vec3f {
+  let n = i32(LUT[0]);
+  if (n < 2) { return x; }
+  let dmin = vec3f(LUT[1], LUT[2], LUT[3]);
+  let dmax = vec3f(LUT[4], LUT[5], LUT[6]);
+  let u = clamp((x - dmin) / max(dmax - dmin, vec3f(1e-6)), vec3f(0.0), vec3f(1.0)) * f32(n - 1);
+  let i0 = min(vec3i(floor(u)), vec3i(n - 2));
+  let t = u - vec3f(i0);
+  var acc = vec3f(0.0);
+  for (var k = 0; k < 8; k++) {
+    let o = vec3i(k & 1, (k >> 1) & 1, (k >> 2) & 1);
+    let w = select(1.0 - t.x, t.x, o.x == 1) * select(1.0 - t.y, t.y, o.y == 1) * select(1.0 - t.z, t.z, o.z == 1);
+    acc += w * lut_at(i0 + o, n);
+  }
+  return acc;
+}
 fn to_ycc(x: vec3f) -> vec3f {
   let kg = 1.0 - P.kr - P.kb;
   let y = P.kr * x.x + kg * x.y + P.kb * x.z;
@@ -434,7 +458,7 @@ fn convert(@builtin(global_invocation_id) gid: vec3u) {
     for (var dx = 0u; dx < 2u; dx++) {
       let p = vec2u(2u * gid.x + dx, 2u * gid.y + dy);
       if (p.x < dims.x && p.y < dims.y) {
-        let ycc = to_ycc(inv_transfer(textureLoad(ext, p).rgb, tr));
+        let ycc = to_ycc(apply_lut(inv_transfer(textureLoad(ext, p).rgb, tr)));
         textureStore(outY, p, vec4f(ycc.x, 0.0, 0.0, 1.0));
         textureStore(outCF, p, vec4u(pack2x16float(ycc.yz), 0u, 0u, 0u));
         cs += ycc.yz;

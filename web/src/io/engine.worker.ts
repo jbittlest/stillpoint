@@ -31,6 +31,7 @@ import { chooseEncoder, codecOptions, type EncoderChoice } from './encode';
 import { clearOpfsExports, createSink } from './mux';
 import { planIndexer, renderClip } from './pipeline';
 import { runVisionPass } from '../vision/analyze';
+import type { CubeLut } from '../lut';
 import type { DecoderInfo, EngineDebug, EngineIn, EngineOut, ErrorDetails, ExportSettings } from './protocol';
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
@@ -66,6 +67,10 @@ let playCtl: AbortController | null = null;
 let exporting: AbortController | null = null;
 /** the vision second pass in progress (holds the decoder lock) */
 let visionCtl: AbortController | null = null;
+/** colour LUT for exports, and whether the preview shows it too (EngineIn 'lut') */
+let exportLut: CubeLut | null = null;
+let previewLutOn = true;
+const previewLut = () => (previewLutOn ? exportLut : null);
 /** warpers replaced while an export was using them; destroyed when it ends */
 const retired: Warper[] = [];
 
@@ -141,7 +146,7 @@ async function previewWarper(): Promise<Warper | null> {
   try {
     const scaled: Plan = rescalePlan(plan, outW, outH);
     // single-pass (no supersampled downscale): real-time preview, the canvas scales it for display anyway
-    const w = await Warper.create(device, scaled, { kernel: 'catmullrom', antialias: 'off', fill: !!scaled.fill, fillSlots: 2 });
+    const w = await Warper.create(device, scaled, { kernel: 'catmullrom', antialias: 'off', fill: !!scaled.fill, fillSlots: 2, lut: previewLut() });
     pvWarper?.destroy();
     pvWarper = w; pvKey = key;
     return w;
@@ -307,7 +312,7 @@ async function applyPlan(p: Plan, id: number) {
   if (!device) return;
   // full-frame fill plans: scrub / playback show the record's own frame + the soft edge extension where the path
   // leaves it (the export pulls those pixels from neighbouring frames)
-  const w = await Warper.create(device, p, { kernel: 'lanczos3', fill: !!p.fill, fillSlots: 2 });
+  const w = await Warper.create(device, p, { kernel: 'lanczos3', fill: !!p.fill, fillSlots: 2, lut: previewLut() });
   // swap only if nothing newer arrived meanwhile
   if (id < warperPlanId) { w.destroy(); return; }
   const old = warper;
@@ -471,7 +476,8 @@ async function runExport(s: ExportSettings) {
       }
     }
     // full-frame fill: the export gets its own Warper with the whole slot ring (2 x fill look-ahead + 2 frames)
-    if (expPlan !== base || expPlan.fill) own = expWarper = await Warper.create(dev, expPlan, { kernel: 'lanczos3', fill: !!expPlan.fill });
+    if (expPlan !== base || expPlan.fill) own = expWarper = await Warper.create(dev, expPlan, { kernel: 'lanczos3', fill: !!expPlan.fill, lut: exportLut });
+    else expWarper.setLut(exportLut);      // the preview warper (restored to the preview's LUT when the export ends)
     const first = Math.max(0, s.first), last = Math.min(index.n - 1, s.last);
     const identity = o.fps === 'source';
     const schedule = buildSchedule(index.pts.subarray(first, last + 1), {
@@ -483,13 +489,14 @@ async function runExport(s: ExportSettings) {
     if (s.sink.kind !== 'fsa') await clearOpfsExports();
     const sink = await createSink(s.sink);
     const cs = colorSpaceOf(video);
-    const sdr709 = !cs || ((cs.primaries ?? 'bt709') === 'bt709' && (cs.transfer ?? 'bt709') === 'bt709');
+    // a LUT grades to Rec.709 (e.g. D-Log M -> Rec.709): the output is BT.709 whatever the source was tagged
+    const sdr709 = !!exportLut || !cs || ((cs.primaries ?? 'bt709') === 'bt709' && (cs.transfer ?? 'bt709') === 'bt709');
     const result = await renderClip({
       file, info, video, index, plan: expPlan, warper: expWarper, schedule, identity, readSamples, encoder: enc, sink,
       frames: (a, b) => sess.frames(a, b, { purpose: 'export', signal: ctl.signal, gaps: 'fail', ...sess.opts.limits.export }),
       first, last, includeAudio: s.includeAudio, signal: ctl.signal,
       colorSpace: sdr709 ? { primaries: 'bt709', transfer: 'bt709', matrix: 'bt709', fullRange: false } : undefined,
-      blendTransfer: blendTransferFor(cs),
+      blendTransfer: exportLut ? 'bt709' : blendTransferFor(cs),
       // natural motion blur: 180° synthetic shutter (gyro sub-frame warps between the blended frames)
       shutterS: o.motionBlur && o.timing === 'realtime' && o.fps !== 'source' && debug.blur !== 'frames' ? 0.5 / outFps : undefined,
       onProgress: p => post({ type: 'export-progress', p }),
@@ -510,6 +517,7 @@ async function runExport(s: ExportSettings) {
     });
   } finally {
     own?.destroy();
+    warper?.setLut(previewLut());
     release();
     exporting = null;
     for (const w of retired.splice(0)) if (w !== warper) w.destroy();
@@ -612,6 +620,15 @@ scope.onmessage = (ev: MessageEvent<EngineIn>) => {
     case 'vision': void runVision(m); break;
     case 'vision-cancel': visionCtl?.abort(); break;
     case 'refile': serial(() => refile(m)); break;
+    case 'lut':
+      exportLut = m.lut;
+      previewLutOn = m.preview;
+      if (!exporting) {
+        try { warper?.setLut(previewLut()); pvWarper?.setLut(previewLut()); }
+        catch (e) { post({ type: 'error', message: 'Couldn’t load the LUT on the GPU: ' + errText(e) }); }
+        if (!playing) redrawHeld();
+      }
+      break;
     // test hook (window.__sp_readfault): the next N reads of the open clip fail with NotFoundError (Infinity = gone)
     case 'read-fault': injectReadFault(file, m.failures); break;
   }

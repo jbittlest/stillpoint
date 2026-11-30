@@ -14,7 +14,7 @@ import { checkCrop, pathJitterPx, type PathProblem } from '../src/smooth';
 import type { AspectChoice, SizeChoice } from '../src/types';
 
 const SIZES: SizeChoice[] = ['source', '2.7k', '1440p', '1080p', '720p', { width: 1000 }, { width: 1001 }];
-const ASPECTS: AspectChoice[] = ['source', '16:9', '4:3', '1:1', '9:16'];
+const ASPECTS: AspectChoice[] = ['source', '16:9', '4:3', '1:1', '4:5', '9:16'];
 const label = (s: SizeChoice) => (typeof s === 'object' ? `w${s.width}` : s);
 
 const fixtures = new Map<string, PathFixture>();
@@ -111,6 +111,9 @@ describe('outputGeometry', () => {
     expect(G('720p', '9:16')).toEqual([720, 1280]);
     expect(G('2.7k', '9:16')).toEqual([1520, 2704]);
     expect(G('source', '9:16')).toEqual([1214, 2160]);
+    // 4:5 (Instagram portrait), as the Mac app
+    expect(G('1080p', '4:5')).toEqual([1080, 1350]);
+    expect(G('source', '4:5')).toEqual([1728, 2160]);
     expect(G({ width: 1000 }, '16:9')).toEqual([1000, 562]);
     expect(G({ width: 1001 }, '16:9')).toEqual([1000, 562]);
     expect(G({ width: 1000 }, '9:16')).toEqual([1000, 1776]);

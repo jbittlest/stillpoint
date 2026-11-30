@@ -73,6 +73,21 @@ class AnalysisCancelled(Exception):
 # ============================================================================================ parameters
 
 
+# engine v8 'optical' closed loop (AnalyzeParams.optical): the fields it sets. Gate evidence: work/gate/v8_optical/.
+OPTICAL_PRESET = dict(fold_delta=True, fold_bands=3, delta_xover_hz=4.0, delta_support_lo=0.4, delta_support_hi=0.7,
+                      closed_loop_iters=3, floor_px=0.0, refine_floor_px=0.0, refine_max_frac=1.0, inc_min_px=0.0,
+                      inc_rel_min=0.0, min_improve=0.0, loop_iters_oa4=-1, measure_open_loop_oa4=True)
+
+
+def apply_optical(prm: 'AnalyzeParams') -> 'AnalyzeParams':
+    """prm with OPTICAL_PRESET applied when prm.optical (closed_loop_iters only raised, never lowered)."""
+    if not getattr(prm, 'optical', False):
+        return prm
+    d = dict(OPTICAL_PRESET)
+    d['closed_loop_iters'] = max(int(prm.closed_loop_iters), int(d['closed_loop_iters']))
+    return replace(prm, **d)
+
+
 @dataclass
 class AnalyzeParams:
     smoothness: float = 1.0
@@ -129,6 +144,23 @@ class AnalyzeParams:
     refine_max_frac: float = 0.15        # 2nd+ folds re-measure at most this fraction of the 1-s windows (largest
                                          # increments first); M2: a 2nd fold gained <= 1-5 % for up to 35 % of a pass
     preview_width: int = 960
+    imu_hf_hz: float = 0.0               # > 0: attitude content above this is scaled by imu_hf_gain (plan_build.
+    imu_hf_gain: float = 1.0             # attenuate_imu_hf; 0 = zero-phase low-pass). Engine v8 diagnostics
+    optical: bool = False                # engine v8 'optical' closed loop: OPTICAL_PRESET below (three-frame delta
+                                         # measurement, per-row-band fold, up to 3 folds without convergence floors,
+                                         # delta-support trust); individual fields given explicitly still apply when
+                                         # optical is False. Per-camera default in app_bridge.CAMERA_OPTION_DEFAULTS
+    fold_bands: int = 0                  # > 0: per-row-band fold with this many bands (ResidualParams.n_bands; implies
+                                         # time alignment); engine v8
+    fold_delta: bool = False             # engine v8: fold the three-frame delta measurement (residual.delta_flow,
+                                         # parallax-cancelling, row-quadratic) instead of the single-pair errors; with
+                                         # fold_bands > 0 its row knots are folded per band
+    delta_support_lo: float = 0.0        # > 0: a pair's weight also ramps up with the delta fit's own support
+    delta_support_hi: float = 0.7        # (from lo to hi), see delta_dense
+    delta_xover_hz: float = 1.0          # below this the fold uses the single-pair errors, above it the delta ones
+    band_strength: float = 1.0           # band knots = frame fold + band_strength x (band fold - frame fold)
+    fold_time_align: bool = False        # place each measured error at the source-row TIME of the fit's textured rows
+                                         # (measurement_time_offsets) instead of the centre-row time; engine v8
     hp_hz: float = 1.0                   # fold high-pass
     hp_order: int = 4                    # fold high-pass order (the integrated error has degrees of LF drift)
     clamp_deg: float = 0.5
@@ -449,15 +481,16 @@ def _dense(res: dict, n_frames: int) -> dict:
     d['err'][k0[ok]] = np.asarray(res['err_rotvec'])[ok]
     d['conf'][k0[ok]] = np.asarray(res['conf'])[ok]
     d['measured'][k0[ok]] = True
-    for key in ('inlier_frac', 'parallax_px', 'agree_px', 'sigma_px', 'support'):
+    for key in ('inlier_frac', 'parallax_px', 'agree_px', 'sigma_px', 'support', 'delta_support'):
         if key in res:
             a = np.full(P, np.nan)
             a[k0[ok]] = np.asarray(res[key])[ok]
             d[key] = a
-    for key in ('rotvec', 'expected_rotvec'):
+    for key in ('rotvec', 'expected_rotvec', 'y_eff', 'band_err', 'band_y', 'delta_knots'):
         if key in res:
-            a = np.full((P, 3), np.nan)
-            a[k0[ok]] = np.asarray(res[key])[ok]
+            src = np.asarray(res[key])
+            a = np.full((P,) + src.shape[1:], np.nan)
+            a[k0[ok]] = src[ok]
             d[key] = a
     d['px_per_rad'] = res.get('px_per_rad')
     return d
@@ -470,7 +503,7 @@ def _merge(old: dict, new: dict) -> dict:
     for k, v in old.items():
         if isinstance(v, np.ndarray) and k in new:
             nv = new[k]
-            out[k] = np.where(m[:, None] if v.ndim == 2 else m, nv, v)
+            out[k] = np.where(m.reshape((-1,) + (1,) * (v.ndim - 1)), nv, v)
         else:
             out[k] = v
     out['measured'] = old['measured'] | m
@@ -767,9 +800,171 @@ def _prefetch(iterable, depth: int = 128):
                 pass
 
 
+def measurement_time_offsets(plan: Plan, dense: dict, readout_s: float, preview_width: int,
+                             smooth_half: int = 3) -> tuple[np.ndarray, dict]:
+    """Per-RECORD time offset (s, (F,)) of the closed-loop measurement w.r.t. the record's centre-row time.
+
+    A preview pair's rotation fit is dominated by its textured rows (sky carries nothing, the ground carries
+    everything), and those rows were read out at another time than the centre row. residual._esm reports the
+    fit's row centre of mass per axis (`y_eff`, preview px); here it is mapped through the preview plan to its
+    SOURCE row, whose rolling-shutter time is readout * ((y_s + 0.5) / H - 0.5) after the centre row. The fold then
+    places each measured error at that time instead of the centre-row time (fold_time_align): with the knots at
+    the centre time the 8-30 Hz correction was applied 1-4 ms early or late on the O3 (the final residual is
+    -delta x d/dt(open-loop error), same delta on all three axes, R^2 0.5-0.9 per 2-s window on DJI_0034).
+    Pairs without a y_eff get the running median of their neighbours (0 if none); the per-pair offsets are
+    median-smoothed over +-smooth_half pairs and averaged onto the records."""
+    from .render_ref import source_points
+    F = plan.n_frames
+    P = F - 1
+    ye = dense.get('y_eff')
+    tau = np.full(P, np.nan)
+    info = dict(n=0)
+    if ye is None or P < 1:
+        return np.zeros(F), info
+    pplan = _preview_plan(plan)
+    scale = float(preview_width) / plan.out_w
+    yv = np.nanmean(np.asarray(ye, dtype=np.float64), axis=1) if np.ndim(ye) == 2 else np.asarray(ye)
+    ok = np.flatnonzero(np.isfinite(yv) & np.asarray(dense['measured'], bool))
+    H = float(plan.src_h)
+    xc = (plan.out_w - 1) / 2.0
+    for k in ok:
+        y_o = (yv[k] + 0.5) / scale - 0.5
+        S, v = source_points(pplan, int(k), np.array([[xc, y_o]]))
+        if bool(v[0]) and np.isfinite(S[0, 1]):
+            tau[k] = readout_s * ((S[0, 1] + 0.5) / H - 0.5)
+    good = np.isfinite(tau)
+    info['n'] = int(good.sum())
+    if not good.any():
+        return np.zeros(F), info
+    from .closedloop import _running_nanmedian
+    tm = _running_nanmedian(tau, max(1, int(smooth_half)))
+    tm = np.where(np.isfinite(tm), tm, np.nan)
+    if not np.isfinite(tm).all():
+        idx = np.arange(P)
+        f = np.isfinite(tm)
+        tm = np.interp(idx, idx[f], tm[f])
+    lim = 0.5 * readout_s
+    tm = np.clip(tm, -lim, lim)
+    tf = np.r_[tm[:1], 0.5 * (tm[:-1] + tm[1:]), tm[-1:]]
+    info.update(mean_ms=float(np.mean(tf) * 1e3), std_ms=float(np.std(tf) * 1e3),
+                p5_ms=float(np.percentile(tf, 5) * 1e3), p95_ms=float(np.percentile(tf, 95) * 1e3))
+    return tf, info
+
+
+def delta_dense(dense: dict, fs: float, knots_yn, preview_h: int, conf_lo: float = 0.3, conf_min: float = 0.6,
+                xover_hz: float = 1.0, support_lo: Optional[float] = None, support_hi: float = 0.7) -> dict:
+    """Dense measurement whose per-pair errors come from the three-frame DELTA measurement (residual.delta_flow):
+    per row knot j, rel_j = integral of the deltas (closedloop.weighted_integrate, pair-confidence weights) with its
+    < 1 Hz part replaced by the single-pair error (the judge's reconstruct_velocity idea; the fold high-passes at
+    1 Hz anyway). Returns a copy with err = the centre knot, band_err / band_y = all knots (for the per-row-band
+    fold) and y_eff = the centre knot's row. Pairs without a delta keep the single-pair value."""
+    from .closedloop import weighted_integrate, pair_weights
+    D = dense.get('delta_knots')
+    if D is None:
+        return dense
+    P, nk, _ = D.shape
+    single = np.where(np.isfinite(dense['err']), dense['err'], 0.0)
+    ok = np.isfinite(D).all(axis=(1, 2)) & np.asarray(dense['measured'], bool)
+    conf = np.asarray(dense['conf'], np.float64)
+    if support_lo is not None and dense.get('delta_support') is not None:
+        # the delta measurement cancels constant-velocity parallax: trust it by its own fit support, where the
+        # single-pair confidence (inlier fraction / flow-vs-direct agreement, both parallax-sensitive) is low
+        ramp = np.clip((np.nan_to_num(dense['delta_support']) - support_lo) / max(support_hi - support_lo, 1e-6), 0, 1)
+        conf = np.where(ok, np.maximum(conf, conf_lo + (conf_min - conf_lo) * ramp), conf)
+    wpair = pair_weights(conf, conf_lo, conf_min)
+    # increments D[k] = rel[k] - rel[k-1] (k >= 1)
+    wi = np.where(ok[1:] & ok[:-1], np.minimum(wpair[1:], wpair[:-1]), 0.0)
+    out = dict(dense)
+    lp = butter(4, float(xover_hz), btype='lowpass', fs=fs, output='sos')
+    rel = np.empty((P, nk, 3))
+    for j in range(nk):
+        inc = np.where(ok[1:, None], D[1:, j], 0.0)
+        r = weighted_integrate(inc, wi, 0.01, fs=fs, anchor_s=0.3) if P > 8 else single.copy()
+        pad = min(P - 1, int(3 * fs))
+        corr = sosfiltfilt(lp, single - r, axis=0, padtype='odd', padlen=pad) if P > 16 else single - r
+        rel[:, j] = r + corr
+    use = ok | np.r_[ok[1:], False]
+    rel = np.where(use[:, None, None], rel, single[:, None, :])
+    rel = np.where(np.asarray(dense['measured'], bool)[:, None, None], rel, np.nan)
+    c = nk // 2
+    yk = (np.asarray(knots_yn, np.float64) + 0.5) * preview_h - 0.5
+    out['err'] = rel[:, c].copy()
+    out['band_err'] = rel
+    out['band_y'] = np.broadcast_to(yk, (P, nk)).copy()
+    out['y_eff'] = np.broadcast_to(yk[c], (P, 1)).copy()
+    out['delta_frac'] = float(ok.mean())
+    out['conf'] = conf
+    if dense.get('delta_support') is not None:
+        sp = np.asarray(dense['delta_support'])[ok]
+        out['delta_support_pct'] = [float(x) for x in np.percentile(sp, [10, 50, 90])] if len(sp) else []
+    return out
+
+
+class BandCorrection(ResidualCorrection):
+    """Correction with several knots per record (one per row band, at the band's row time); frame_idx maps every
+    knot to its record so per-record factors (local acceptance, jump guard) apply to all of a record's knots."""
+
+    def __init__(self, t_knots, rotvec, frame_idx, diagnostics=None):
+        super().__init__(t_knots, rotvec, diagnostics)
+        self.frame_idx = np.asarray(frame_idx, dtype=np.int64)
+
+    def scaled(self, m):
+        m = np.asarray(m, dtype=np.float64)
+        return BandCorrection(self.t_knots, self.rotvec_knots * m[self.frame_idx][:, None], self.frame_idx,
+                              self.diagnostics)
+
+
+def _fold_bands(tel, plan, dense: dict, q_cam_fn, frames, fs, prm, f1920: float, weights: np.ndarray,
+                pred_px, readout_s: float, log=None):
+    """Per-row-band fold (engine v8): the frame fold (time-aligned) plus one fold per band of preview rows, each
+    placed at its band's source-row time; knot values = frame correction + band_strength x (band - frame)."""
+    t_m, info_m = measurement_time_offsets(plan, dense, readout_s, prm.preview_width)
+    corr_m = _fold(tel, plan, dense, q_cam_fn, frames, fs, prm, f1920, weights, pred_px, t_offset=t_m)
+    be = dense.get('band_err')
+    by = dense.get('band_y')
+    if be is None or corr_m.diagnostics.get('identity'):
+        return corr_m, dict(frame=info_m, bands=0)
+    F = len(frames)
+    ft = tel.frame_t[frames]
+    nb = be.shape[1]
+    T, V, I = [], [], []
+    binfo = []
+    s_ = float(prm.band_strength)
+    for b in range(nb):
+        db = dict(dense, err=be[:, b], y_eff=by[:, b:b + 1])
+        okb = np.isfinite(be[:, b]).all(1)
+        msd = np.asarray(dense['measured'], bool)
+        if not msd.any() or okb[msd].mean() < 0.5:
+            binfo.append(dict(band=b, skipped=True, frac=float(okb[msd].mean()) if msd.any() else 0.0))
+            continue
+        wb = np.where(okb, weights, 0.0)
+        t_b, ib = measurement_time_offsets(plan, db, readout_s, prm.preview_width)
+        cb = _fold(tel, plan, db, q_cam_fn, frames, fs, prm, f1920, wb, pred_px, t_offset=t_b)
+        tb = ft + t_b
+        vm = corr_m.rotvec(tb)
+        vb = vm if cb.diagnostics.get('identity') else cb.rotvec_knots
+        T.append(tb)
+        V.append(vm + s_ * (vb - vm))
+        I.append(np.arange(F))
+        binfo.append(dict(band=b, mean_ms=ib.get('mean_ms'), dev_rms_deg=float(np.rad2deg(np.sqrt(np.mean(np.sum((vb - vm) ** 2, 1)))))))
+    if not T:
+        return corr_m, dict(frame=info_m, bands=binfo)
+    T = np.concatenate(T)
+    V = np.concatenate(V)
+    I = np.concatenate(I)
+    o = np.lexsort((T, I))
+    T, V, I = T[o], V[o], I[o]
+    keep = np.r_[True, np.diff(T) > 2e-4]
+    T, V, I = T[keep], V[keep], I[keep]
+    if np.any(np.diff(T) <= 0):                      # pathological ordering: fall back to the frame fold
+        return corr_m, dict(frame=info_m, bands=binfo, fallback=True)
+    return BandCorrection(T, V, I, corr_m.diagnostics), dict(frame=info_m, bands=binfo)
+
+
 def _fold(tel, plan, dense: dict, q_cam_fn, frames, fs, prm, f1920: float, weights: np.ndarray,
-          pred_px: Optional[np.ndarray] = None):
-    """Robust fold of a dense measurement (closedloop.fold_residuals) with explicit pair weights."""
+          pred_px: Optional[np.ndarray] = None, t_offset: Optional[np.ndarray] = None):
+    """Robust fold of a dense measurement (closedloop.fold_residuals) with explicit pair weights.
+    t_offset (F,) s: knot time offsets of the measurement (measurement_time_offsets; None = centre-row time)."""
     F = len(frames)
     rel = np.where(np.isfinite(dense['err']), dense['err'], 0.0)
     w = np.asarray(weights, dtype=np.float64).copy()
@@ -787,7 +982,8 @@ def _fold(tel, plan, dense: dict, q_cam_fn, frames, fs, prm, f1920: float, weigh
             w[a - 1] = 0.0
     ft = tel.frame_t[frames]
     v2c = qmul(qconj(q_cam_fn(ft)), plan.virt_q)
-    return fold_residuals(ft, rel, dense['conf'], fs=fs, hp_hz=prm.hp_hz, clamp_deg=prm.clamp_deg,
+    tk = ft if t_offset is None else ft + np.asarray(t_offset, dtype=np.float64)
+    return fold_residuals(tk, rel, dense['conf'], fs=fs, hp_hz=prm.hp_hz, clamp_deg=prm.clamp_deg,
                           virt_to_cam_q=v2c, conf_min=prm.conf_min, conf_lo=prm.conf_lo, hp_order=prm.hp_order,
                           lam=prm.wi_lambda, weights=w, support_lo=max(0.0, prm.support_min - 0.1),
                           support_hi=prm.support_min + 0.1, px_per_rad=f1920,
@@ -1475,6 +1671,7 @@ class _OffsetStream:
 
 
 def _analyze(video, out_dir, prm: AnalyzeParams, pg: _Progress, job) -> dict:
+    prm = apply_optical(prm)
     from .calib import self_calibrate
     from .framestream import FrameStream
     from .residual import ResidualParams, make_pool, shutdown_pool
@@ -1498,6 +1695,10 @@ def _analyze(video, out_dir, prm: AnalyzeParams, pg: _Progress, job) -> dict:
         if gyro_rep.get('checked'):
             _log(prm, f'gyro health: {gyro_rep.get("n_bursts", 0)} false bursts'
                       + (', repaired' if gyro_rep.get('repaired') else ''))
+    if prm.imu_hf_hz and prm.imu_hf_hz > 0 and prm.imu_hf_gain != 1.0:
+        from .plan_build import attenuate_imu_hf
+        tel = attenuate_imu_hf(tel, prm.imu_hf_hz, prm.imu_hf_gain)
+        _log(prm, f'imu attitude above {prm.imu_hf_hz:g} Hz x{prm.imu_hf_gain:g}')
     if tel.eis_baked:
         raise NotImplementedError(f'{video}: in-camera EIS is baked into the picture; the gyro no longer '
                                   'describes the pixels. Stillpoint needs EIS-off footage.')
@@ -1535,6 +1736,10 @@ def _analyze(video, out_dir, prm: AnalyzeParams, pg: _Progress, job) -> dict:
     memw = _MemWatch(pg).start() if prm.mem_watch else None
     solver: dict = dict(s=None, ok=True, n=0, s_total=0.0)
     res_prm = ResidualParams(**(prm.residual_overrides or {}))
+    if prm.fold_bands and prm.fold_bands > 0 and not prm.fold_delta:
+        res_prm = replace(res_prm, n_bands=int(prm.fold_bands))
+    if prm.fold_delta:
+        res_prm = replace(res_prm, delta_flow=True)
     will_measure = not (prm.closed_loop_iters == 0 and not prm.measure_open_loop)
     pool_stage = 'measure' if (will_measure or prm.mesh_residual) else \
         ('quality' if (prm.quality and F >= 90) else 'none')
@@ -1762,6 +1967,12 @@ def _analyze(video, out_dir, prm: AnalyzeParams, pg: _Progress, job) -> dict:
                                   prefetch=rplan['prefetch'])
             tm_meas = time.perf_counter() - ti
             dn = _dense(res, F)
+            if prm.fold_delta and dn.get('delta_knots') is not None:
+                dn = delta_dense(dn, fs, res_prm.delta_knots_yn, int(round(plan.out_h * prm.preview_width / plan.out_w)),
+                                 prm.conf_lo, prm.conf_min, prm.delta_xover_hz,
+                                 prm.delta_support_lo if prm.delta_support_lo > 0 else None, prm.delta_support_hi)
+                _log(prm, f'delta: {dn.get("delta_frac", 0):.2f} of pairs, support p10/50/90 {dn.get("delta_support_pct")}, '
+                          f'trusted {float((pair_weights(dn["conf"], prm.conf_lo, prm.conf_min) > 0).mean()):.2f}')
             rec = dict(iter=i, measure_s=tm_meas, pairs_per_s=res['timing']['pairs_per_s'],
                        timing={k_: v_ for k_, v_ in res['timing'].items() if np.isscalar(v_)},
                        n_pairs_measured=int(dn['measured'].sum()),
@@ -1836,7 +2047,19 @@ def _analyze(video, out_dir, prm: AnalyzeParams, pg: _Progress, job) -> dict:
             conv_w = h_best <= (prm.floor_px if i == 0 else max(prm.floor_px, prm.refine_floor_px))
             wts = pair_weights(dn['conf'], prm.conf_lo, prm.conf_min) * dn['measured']
             wts = wts * ~(frozen_w | conv_w)[pidx] * ~veto_pair_mask
-            corr = _fold(tel, plan, dn, q_fn, frames, fs, prm, f1920, wts, pred)
+            t_off = None
+            rd_ = float(tm.readout_s if tm.readout_s is not None else tel.readout_s)
+            if prm.fold_bands and prm.fold_bands > 0 and dn.get('band_err') is not None:
+                corr, binfo = _fold_bands(tel, plan, dn, q_fn, frames, fs, prm, f1920, wts, pred, rd_)
+                rec['bands'] = binfo
+                _log(prm, f'fold {i + 1}: bands {binfo}')
+            elif prm.fold_time_align:
+                rd = float(tm.readout_s if tm.readout_s is not None else tel.readout_s)
+                t_off, tinfo = measurement_time_offsets(plan, dn, rd, prm.preview_width)
+                rec['time_align'] = tinfo
+                _log(prm, f'fold {i + 1}: measurement time offsets {tinfo}')
+            if not (prm.fold_bands and prm.fold_bands > 0 and dn.get('band_err') is not None):
+                corr = _fold(tel, plan, dn, q_fn, frames, fs, prm, f1920, wts, pred, t_offset=t_off)
             d = corr.diagnostics
             rec['fold'] = {k: (float(d[k]) if np.isscalar(d.get(k)) else None) for k in
                            ('hf_rms_deg', 'lf_rms_deg', 'corr_rms_deg', 'corr_max_deg', 'clamp_frac', 'bad_frac',

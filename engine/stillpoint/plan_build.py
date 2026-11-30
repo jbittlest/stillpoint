@@ -19,7 +19,7 @@ from typing import Callable, Optional
 
 import numpy as np
 
-from .geom import Lens, qexp, qmul, qnormalize, quat_to_mat
+from .geom import Lens, qconj, qexp, qlog, qmul, qnormalize, quat_to_mat
 from .types import Plan, Telemetry, TimeModel
 
 __all__ = ['camera_orientation_fn', 'build_plan', 'effective_lens', 'effective_readout', 'row_samples_y',
@@ -80,6 +80,34 @@ def camera_orientation_fn(tel: Telemetry, tm: Optional[TimeModel] = None,
 # >= 3.5 ms, continuous in between (auto exposure moves smoothly, so no timing steps).
 AVG_E0_S = 0.0020
 AVG_E1_S = 0.0035
+
+
+def attenuate_imu_hf(tel: Telemetry, fc_hz: float, gain: float = 0.0, carrier_hz: float = 5.0) -> Telemetry:
+    """Telemetry whose attitude content above fc_hz is scaled by `gain` (0 = zero-phase low-pass).
+
+    q = q_s * Exp(d) with q_s a sign-aligned chordal low-pass of q (carrier_hz, Butterworth 4, zero phase) and d
+    small; d is split at fc_hz (zero-phase Butterworth 4) and its high part scaled: q' = q_s * Exp(LP(d) + g HP(d)).
+    Content below fc_hz is kept to O(|d|^2). Returns the same object when fc_hz <= 0 or gain == 1."""
+    from dataclasses import replace
+    from scipy.signal import butter, sosfiltfilt
+    if not fc_hz or fc_hz <= 0 or gain == 1.0:
+        return tel
+    t = np.asarray(tel.imu_t, np.float64)
+    q = np.asarray(tel.imu_q, np.float64)
+    if len(t) < 64:
+        return tel
+    fs = 1.0 / float(np.median(np.diff(t)))
+    if fc_hz >= 0.45 * fs:
+        return tel
+    def lp(x, f):
+        return sosfiltfilt(butter(4, f, btype='lowpass', fs=fs, output='sos'), x, axis=0)
+    qs = qnormalize(lp(q, min(carrier_hz, 0.45 * fs)))
+    d = qlog(qmul(qconj(qs), q))
+    dl = lp(d, fc_hz)
+    qn = qnormalize(qmul(qs, qexp(dl + float(gain) * (d - dl))))
+    sg = np.sign(np.sum(qn * q, axis=1))
+    sg[sg == 0] = 1.0
+    return replace(tel, imu_q=qn * sg[:, None])
 
 
 def exposure_avg_window(exposure: np.ndarray) -> np.ndarray:

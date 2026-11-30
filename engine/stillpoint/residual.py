@@ -90,6 +90,24 @@ class ResidualParams:
     epi_min_inlier: float = 0.6         # ... run it when the rotation-only inlier fraction is below this
     epi_tol_px: float = 0.5             # ... inlier tolerance on the flow component across the epipolar line
     chunk: int = 32                     # pairs per parallel batch
+    n_bands: int = 0                    # > 0: also fit a rotation per horizontal band of preview rows (engine v8,
+                                        # 'per row band' fold): one Gauss-Newton step per band from the global fit,
+                                        # band_err (n_bands,3) + band_y (row centre of mass) per pair
+    band_min_pix: int = 400             # bands with fewer fit pixels report NaN
+    delta_flow: bool = False            # engine v8: also measure the three-frame DELTA of the residual rotation
+                                        # (forward + backward DIS flow of the middle frame: constant-velocity
+                                        # parallax cancels) with a row-quadratic rotation model, reported at
+                                        # delta_knots_yn (normalised preview rows) -> 'delta_knots' (3 knots x 3)
+    delta_knots_yn: tuple = (-0.35, 0.0, 0.35)
+    delta_method: str = 'flow'          # 'klt': KLT corners of the middle frame (_delta_klt); 'flow': DIS forward +
+                                        # backward flow sum (DIS over-reads sub-pixel motion); 'direct': photometric
+                                        # (~2.5x slower per pair; no better than 'flow' on the judge)
+    klt_points: int = 3000              # delta_method 'klt': corners, quality, min distance, LK window, fb check
+    klt_quality: float = 0.003
+    klt_min_dist: int = 8
+    klt_win: int = 15
+    klt_fb_px: float = 0.3
+    delta_ridge: float = 0.05           # ridge on the row-slope / curvature terms (relative to the constant term)
 
 
 # ----------------------------------------------------------------------------- small helpers
@@ -234,7 +252,12 @@ def _flow_stage(A, B, vA, vB, K, R_exp, p: ResidualParams) -> dict:
     inl = float((tex_ok & (res < p.inlier_tol_px)).sum()) / n_tex
     moderate = tex_ok & (res < 3.0)
     par = float(np.sqrt(np.mean(res[moderate] ** 2))) if moderate.any() else float('nan')
-    out = dict(R_flow=Rt.T.copy(), res=res.astype(np.float32), valid=valid, ok=ok,
+    Xe = Hexp[0, 0] * xs + Hexp[0, 1] * ys + Hexp[0, 2]
+    Ye = Hexp[1, 0] * xs + Hexp[1, 1] * ys + Hexp[1, 2]
+    Ze = Hexp[2, 0] * xs + Hexp[2, 1] * ys + Hexp[2, 2]
+    rf = np.stack([qx - Xe / Ze, qy - Ye / Ze], -1).astype(np.float32)      # residual flow vs the expected rotation
+    out = dict(R_flow=Rt.T.copy(), res=res.astype(np.float32), valid=valid, ok=ok, rf=rf,
+               wtex=wtex.astype(np.float32),
                inlier_frac=inl if ok else 0.0, parallax_px=par, tex_frac=float(tex_ok.mean()),
                prewarp=prewarp)
     if p.epipolar and ok and inl < p.epi_min_inlier:
@@ -436,6 +459,7 @@ def _esm(L: _Level, R: np.ndarray, gain: float, bias: float, iters: int, p: Resi
             th = -np.linalg.solve(N, g)
         except np.linalg.LinAlgError:
             break
+        R_prev = R
         R = _rotm(th[:3]) @ R
         if npar == 5:
             gain += th[3]
@@ -452,9 +476,48 @@ def _esm(L: _Level, R: np.ndarray, gain: float, bias: float, iters: int, p: Resi
             pass
         info['support'] = float((wr[m] > 0.5).mean())
         info['scale_dn'] = float(s)
+        last = (Jg, W, r - (Am[:, 3:] @ th[3:] if npar == 5 else 0.0), R_prev)
         if step_px < 2e-4:
             info['converged'] = True
             break
+    if info['iters'] > 0:
+        # effective image row of the fit, per axis: to first order the estimate of a row-dependent rotation
+        # theta(y) is N^-1 sum_i (J_i J_i^T w_i) theta(y_i), so its row 'centre of mass' per axis is
+        # diag(N3^-1 sum_i J_i J_i^T w_i y_i) (closedloop / pipeline: the fold places the measurement at the
+        # source-row TIME of that row instead of the frame's centre-row time)
+        Jg, W, r_ph, R_prev = last
+        JW = Jg * W[:, None]
+        nb = int(getattr(p, 'n_bands', 0) or 0)
+        if nb > 0:
+            # per-band rotation: one GN step from R_prev on the band's pixels (photometric step kept global)
+            edges = np.linspace(0.0, L.h, nb + 1)
+            bidx = np.clip(np.searchsorted(edges, L.ys, side='right') - 1, 0, nb - 1)
+            b_rv = np.full((nb, 3), np.nan)
+            b_y = np.full(nb, np.nan)
+            b_n = np.zeros(nb)
+            for b in range(nb):
+                mb = (bidx == b) & (W > 0)
+                b_n[b] = mb.sum()
+                if b_n[b] < p.band_min_pix:
+                    continue
+                Nb = JW[mb].T @ Jg[mb]
+                gb = JW[mb].T @ r_ph[mb]
+                try:
+                    db = -np.linalg.solve(Nb + 1e-9 * np.trace(Nb) * np.eye(3), gb)
+                except np.linalg.LinAlgError:
+                    continue
+                b_rv[b] = _logm(_rotm(db) @ R_prev)
+                wy = W[mb] * np.sum(Jg[mb] ** 2, 1)
+                b_y[b] = float(np.sum(wy * L.ys[mb]) / max(np.sum(wy), 1e-12))
+            info['band_R'] = b_rv
+            info['band_y'] = b_y
+            info['band_n'] = b_n
+        N3 = JW.T @ Jg
+        M3 = (JW * L.ys[:, None]).T @ Jg
+        try:
+            info['y_eff'] = np.diag(np.linalg.solve(N3 + 1e-12 * np.trace(N3) * np.eye(3), M3)).copy()
+        except np.linalg.LinAlgError:
+            pass
     return R, gain, bias, info
 
 
@@ -483,6 +546,265 @@ def _weight_map(res_now: np.ndarray, res_stack: list, shape, p: ResidualParams) 
         hard = cv2.erode(hard, np.ones((e, e), np.uint8))
     wg = (soft * hard).astype(np.float32)
     return cv2.resize(wg, (shape[1], shape[0]), interpolation=cv2.INTER_LINEAR)
+
+
+def _delta_fit(ff: dict, fb: dict, K: np.ndarray, shape, p: 'ResidualParams', weight=None) -> tuple:
+    """Three-frame delta of the residual rotation at the middle frame's rows from DIS flow, ((n_knots, 3) rad, support).
+
+    ff: _flow_stage(A_k -> A_k+1, expected R_k), fb: _flow_stage(A_k -> A_k-1, expected R_k-1^T), both on A_k's flow
+    grid. Their residual flows are J theta_f + par and J theta_b - par for a constant-velocity translation
+    (par = parallax flow), so the SUM is J (theta_f + theta_b) = J (err_k - err_k-1) without the parallax. theta is
+    modelled as a quadratic in the normalised row yn (rolling-shutter time within the frame): theta(yn) = a + b yn +
+    c (yn^2 - 1/12), fitted with IRLS-Cauchy weights (texture x validity x the far-field weight map if given).
+    support = weighted fraction of grid points within 0.5 px of the fit (the delta's own confidence)."""
+    nk = len(p.delta_knots_yn)
+    out = np.full((nk, 3), np.nan)
+    if not (ff.get('ok') and fb.get('ok')):
+        return out, 0.0
+    Hh, Ww = shape
+    s_ = p.flow_step
+    ys, xs = np.mgrid[s_ // 2:Hh:s_, s_ // 2:Ww:s_]
+    v = ff['valid'] & fb['valid']
+    w = (ff['wtex'] * v).astype(np.float64)
+    if weight is not None:
+        w = w * cv2.resize(np.asarray(weight, np.float32), (xs.shape[1], xs.shape[0]),
+                           interpolation=cv2.INTER_AREA).astype(np.float64)
+    sel = np.flatnonzero(w.reshape(-1) > 0.05)
+    if len(sel) < 200:
+        return out, 0.0
+    if len(sel) > 8000:
+        sel = sel[:: len(sel) // 8000 + 1]
+    x = xs.reshape(-1)[sel].astype(np.float64)
+    y = ys.reshape(-1)[sel].astype(np.float64)
+    S = (ff['rf'].reshape(-1, 2)[sel] + fb['rf'].reshape(-1, 2)[sel]).astype(np.float64)
+    ww = w.reshape(-1)[sel]
+    f = K[0, 0]
+    u = (x - K[0, 2]) / f
+    vv = (y - K[1, 2]) / K[1, 1]
+    Jx = np.stack([f * u * vv, -f * (1 + u * u), f * vv], 1)
+    Jy = np.stack([f * (1 + vv * vv), -f * u * vv, -f * u], 1)
+    yn = (y - K[1, 2]) / Hh
+    basis = np.stack([np.ones_like(yn), yn, yn * yn - 1.0 / 12.0], 1)
+    A = np.concatenate([(Jx[:, None, :] * basis[:, :, None]).reshape(len(x), 9),
+                        (Jy[:, None, :] * basis[:, :, None]).reshape(len(x), 9)], 0)
+    b = np.concatenate([S[:, 0], S[:, 1]])
+    w2 = np.concatenate([ww, ww])
+    th = np.zeros(9)
+    c = 1.0
+    reg = np.zeros(9)
+    rr = None
+    for it in range(6):
+        r = b - A @ th
+        rr = np.hypot(r[:len(x)], r[len(x):])
+        r2 = np.concatenate([rr, rr])
+        wi = w2 / (1.0 + (r2 / c) ** 2)
+        AW = A * wi[:, None]
+        N = AW.T @ A
+        if it == 0:
+            reg = np.r_[np.zeros(3), np.full(6, p.delta_ridge * float(np.mean(np.diag(N)[:3])))]
+        try:
+            th = np.linalg.solve(N + np.diag(reg) + 1e-12 * np.trace(N) * np.eye(9), AW.T @ b)
+        except np.linalg.LinAlgError:
+            return out, 0.0
+        c = max(0.3, 0.7 * c)
+    r = b - A @ th
+    rr = np.hypot(r[:len(x)], r[len(x):])
+    sup = float(np.sum(ww * (rr < 0.5)) / max(np.sum(ww), 1e-12))
+    T = th.reshape(3, 3)
+    for j, ykn in enumerate(p.delta_knots_yn):
+        out[j] = T[0] + T[1] * ykn + T[2] * (ykn * ykn - 1.0 / 12.0)
+    return out, sup
+
+
+def _rotm_batch(v: np.ndarray) -> np.ndarray:
+    """Rodrigues, vectorised: (n,3) rotation vectors -> (n,3,3)."""
+    v = np.asarray(v, np.float64)
+    a = np.linalg.norm(v, axis=1)
+    k = v / np.maximum(a, 1e-300)[:, None]
+    Kx = np.zeros((len(v), 3, 3))
+    Kx[:, 0, 1], Kx[:, 0, 2], Kx[:, 1, 2] = -k[:, 2], k[:, 1], -k[:, 0]
+    Kx[:, 1, 0], Kx[:, 2, 0], Kx[:, 2, 1] = k[:, 2], -k[:, 1], k[:, 0]
+    s_ = np.sin(a)[:, None, None]
+    c_ = (1 - np.cos(a))[:, None, None]
+    return np.eye(3)[None] + s_ * Kx + c_ * (Kx @ Kx)
+
+
+def _esm_rows(L: '_Level', R: np.ndarray, gain: float, bias: float, p: 'ResidualParams', iters: int = 2) -> np.ndarray:
+    """Row-quadratic refinement of a converged direct fit: theta(yn) = a + b yn + c (yn^2 - 1/12) (normalised
+    row yn = (y - cy) / h) LEFT-multiplied onto R, with gain/bias re-solved; ridge p.delta_ridge on b, c.
+    Returns T (3 basis, 3 axes) or None."""
+    if L.n < 200:
+        return None
+    K = L.K
+    Kinv = np.linalg.inv(K)
+    yn = (L.ys - K[1, 2]) / L.h
+    basis = np.stack([np.ones_like(yn), yn, yn * yn - 1.0 / 12.0], 1)
+    T = np.zeros((3, 3))
+    for it in range(iters):
+        X = L.xs.copy()
+        Y = L.ys.copy()
+        # x' = K (Exp(theta(yn)) R)^T K^-1 x, per pixel
+        th = basis @ T                                                          # (n,3)
+        Rp = np.einsum('nij,jk->nik', _rotm_batch(th), R)
+        Hn = np.einsum('ij,nkj,kl->nil', K, Rp, Kinv)                          # K Rp^T K^-1
+        Z = Hn[:, 2, 0] * X + Hn[:, 2, 1] * Y + Hn[:, 2, 2]
+        mx = (Hn[:, 0, 0] * X + Hn[:, 0, 1] * Y + Hn[:, 0, 2]) / Z
+        my = (Hn[:, 1, 0] * X + Hn[:, 1, 1] * Y + Hn[:, 1, 2]) / Z
+        inside = (mx >= 1) & (mx <= L.w - 2) & (my >= 1) & (my <= L.h - 2)
+        i1 = _sample(L.B, mx, my, cv2.INTER_CUBIC)
+        g1x = _sample(L.gBx, mx, my, cv2.INTER_LINEAR)
+        g1y = _sample(L.gBy, mx, my, cv2.INTER_LINEAR)
+        vb = _sample(L.vB, mx, my, cv2.INTER_NEAREST) > 0
+        m = inside & vb
+        if m.sum() < 200:
+            return None
+        gx = 0.5 * (L.g0x + g1x)
+        gy = 0.5 * (L.g0y + g1y)
+        Jg = gx[:, None] * L.Jx + gy[:, None] * L.Jy
+        r = i1 - (gain * L.i0 + bias)
+        rm = r[m][::7]
+        med = np.median(rm)
+        sc = max(1.4826 * np.median(np.abs(rm - med)), 0.5)
+        wr = 1.0 / (1.0 + (r / (p.cauchy_k * sc)) ** 2)
+        W = L.wp * wr * m
+        A9 = (Jg[:, None, :] * basis[:, :, None]).reshape(L.n, 9)
+        Am = np.concatenate([A9, -L.i0[:, None], -np.ones((L.n, 1))], 1)
+        AW = Am * W[:, None]
+        N = AW.T @ Am
+        g = AW.T @ r
+        d0 = float(np.mean(np.diag(N)[:3]))
+        reg = np.r_[np.zeros(3), np.full(6, p.delta_ridge * d0), 0.0, 0.0]
+        N[np.diag_indices(11)] += reg + 1e-9 * np.trace(N) / 11
+        try:
+            step = -np.linalg.solve(N, g)
+        except np.linalg.LinAlgError:
+            return None
+        T = T + step[:9].reshape(3, 3)
+        gain += step[9]
+        bias += step[10]
+    return T
+
+
+def _delta_direct(A, B, Ap, vA, vB, vP, K, R_f, ph_f, R_exp_f, R_exp_b, w, p: 'ResidualParams') -> np.ndarray:
+    """Three-frame delta with the direct (photometric) fit: forward A->B (already fitted: R_f, ph_f=(gain, bias))
+    and backward A->Ap on the SAME pixels and weights, both refined with the row-quadratic model. A constant-
+    velocity translation biases the two linear fits by opposite amounts, so their sum err_f(yn) + err_b(yn) =
+    err_k(yn) - err_k-1(yn) is free of it to first order. (DIS flow over-reads sub-pixel motion: 0.1 px -> 0.17,
+    0.3 -> 0.41 px on synthetic texture, so the flow-sum version inherited that gain.) Returns (n_knots, 3)."""
+    nk = len(p.delta_knots_yn)
+    out = np.full((nk, 3), np.nan)
+    Rb, ib = _direct_stage(A, Ap, vA, vP, K, np.asarray(R_exp_b, np.float64), w, p, coarse=True)
+    if ib['iters'] == 0:
+        return out
+    Lf = _Level(A, B, vA, vB, K, w, p, 1.0, p.max_pixels)
+    Lb = _Level(A, Ap, vA, vP, K, w, p, 1.0, p.max_pixels)
+    Tf = _esm_rows(Lf, R_f, ph_f[0], ph_f[1], p)
+    Tb = _esm_rows(Lb, Rb, ib.get('gain', 1.0), ib.get('bias', 0.0), p)
+    if Tf is None or Tb is None:
+        return out
+    for j, y in enumerate(p.delta_knots_yn):
+        bvec = np.array([1.0, y, y * y - 1.0 / 12.0])
+        ef = _logm(np.asarray(R_exp_f).T @ _rotm(bvec @ Tf) @ R_f)
+        eb = _logm(np.asarray(R_exp_b).T @ _rotm(bvec @ Tb) @ Rb)
+        out[j] = ef + eb
+    return out
+
+
+def _hpts(Hm: np.ndarray, P: np.ndarray) -> np.ndarray:
+    X = np.c_[P, np.ones(len(P))] @ np.asarray(Hm, np.float64).T
+    return X[:, :2] / X[:, 2:3]
+
+
+def _delta_klt(A, B, Ap, vA, vB, vP, K, R_exp_f, R_exp_b, p: 'ResidualParams') -> tuple:
+    """Three-frame delta from KLT: Shi-Tomasi corners of the middle frame A tracked (pyramidal LK, forward-backward
+    checked, started at the expected-rotation prediction, NO pre-warped image: an interpolated B biases sub-pixel
+    flow) into B (next) and Ap (previous). Residual displacements vs the expected rotations are
+    J theta_f + par and J theta_b - par, so their SUM fits J(yn) (err_k(yn) - err_k-1(yn)) without constant-velocity
+    parallax; theta(yn) row-quadratic as in _delta_fit. On a fast low-flight O3 window (DJI_0028 8-33 s) it agrees
+    with the independent eval's 8-30 Hz motion to 0.04-0.05 px per axis where the DIS flow delta saw almost none
+    of it. Returns ((n_knots, 3) rad, support)."""
+    nk = len(p.delta_knots_yn)
+    out = np.full((nk, 3), np.nan)
+    Hh, Ww = A.shape
+    b = max(8, p.border_px)
+    m = (vA > 0).astype(np.uint8)
+    m = cv2.erode(m, np.ones((2 * b + 1, 2 * b + 1), np.uint8))
+    c = cv2.goodFeaturesToTrack(A, p.klt_points, p.klt_quality, p.klt_min_dist, mask=m, blockSize=7)
+    if c is None or len(c) < 100:
+        return out, 0.0
+    P0 = c[:, 0].astype(np.float32)
+    lk = dict(winSize=(p.klt_win, p.klt_win), maxLevel=3,
+              criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.001))
+    D = []
+    ok = np.ones(len(P0), bool)
+    for img, v, Re in ((B, vB, R_exp_f), (Ap, vP, R_exp_b)):
+        Hx = rel_rotation_homography(K, Re)
+        g = _hpts(Hx, P0.astype(np.float64)).astype(np.float32)
+        Q, st, _ = cv2.calcOpticalFlowPyrLK(A, img, P0.reshape(-1, 1, 2), g.reshape(-1, 1, 2).copy(),
+                                            flags=cv2.OPTFLOW_USE_INITIAL_FLOW, **lk)
+        Pb, st2, _ = cv2.calcOpticalFlowPyrLK(img, A, Q, P0.reshape(-1, 1, 2).copy(),
+                                              flags=cv2.OPTFLOW_USE_INITIAL_FLOW, **lk)
+        Q = Q[:, 0].astype(np.float64)
+        okj = (st[:, 0] == 1) & (st2[:, 0] == 1) & (np.linalg.norm(Pb[:, 0] - P0, axis=1) < p.klt_fb_px)
+        qi = np.clip(np.rint(Q), 0, [Ww - 1, Hh - 1]).astype(np.int64)
+        okj &= (Q[:, 0] >= b) & (Q[:, 0] <= Ww - 1 - b) & (Q[:, 1] >= b) & (Q[:, 1] <= Hh - 1 - b)
+        okj &= v[qi[:, 1], qi[:, 0]] > 0
+        ok &= okj
+        D.append(Q - g)
+    if ok.sum() < 100:
+        return out, 0.0
+    S = D[0][ok] + D[1][ok]
+    x = P0[ok, 0].astype(np.float64)
+    y = P0[ok, 1].astype(np.float64)
+    f = K[0, 0]
+    u = (x - K[0, 2]) / f
+    vv = (y - K[1, 2]) / K[1, 1]
+    Jx = np.stack([f * u * vv, -f * (1 + u * u), f * vv], 1)
+    Jy = np.stack([f * (1 + vv * vv), -f * u * vv, -f * u], 1)
+    yn = (y - K[1, 2]) / Hh
+    basis = np.stack([np.ones_like(yn), yn, yn * yn - 1.0 / 12.0], 1)
+    n = len(x)
+    Am = np.concatenate([(Jx[:, None, :] * basis[:, :, None]).reshape(n, 9),
+                         (Jy[:, None, :] * basis[:, :, None]).reshape(n, 9)], 0)
+    bb = np.concatenate([S[:, 0], S[:, 1]])
+    th = np.zeros(9)
+    cc = 1.0
+    reg = np.zeros(9)
+    for it in range(8):
+        r = bb - Am @ th
+        rr = np.hypot(r[:n], r[n:])
+        wi = np.concatenate([rr, rr])
+        wi = 1.0 / (1.0 + (wi / cc) ** 2)
+        AW = Am * wi[:, None]
+        N = AW.T @ Am
+        if it == 0:
+            reg = np.r_[np.zeros(3), np.full(6, p.delta_ridge * float(np.mean(np.diag(N)[:3])))]
+        try:
+            th = np.linalg.solve(N + np.diag(reg) + 1e-12 * np.trace(N) * np.eye(9), AW.T @ bb)
+        except np.linalg.LinAlgError:
+            return out, 0.0
+        cc = max(0.2, 0.7 * cc)
+    r = bb - Am @ th
+    rr = np.hypot(r[:n], r[n:])
+    sup = float(np.mean(rr < 0.3))
+    T = th.reshape(3, 3)
+    for j, ykn in enumerate(p.delta_knots_yn):
+        out[j] = T[0] + T[1] * ykn + T[2] * (ykn * ykn - 1.0 / 12.0)
+    return out, sup
+
+
+def _delta(A, B, Ap, vA, vB, vP, K, R, info, fa, R_exp_f, R_exp_b, w, p: 'ResidualParams') -> dict:
+    """delta_knots (+ delta_support) of one middle frame with p.delta_method ('flow' | 'direct')."""
+    if p.delta_method == 'klt':
+        d, sup = _delta_klt(A, B, Ap, vA, vB, vP, K, R_exp_f, R_exp_b, p)
+        return dict(delta_knots=d, delta_support=sup)
+    if p.delta_method == 'direct':
+        d = _delta_direct(A, B, Ap, vA, vB, vP, K, R, (info.get('gain', 1.0), info.get('bias', 0.0)), R_exp_f,
+                          R_exp_b, w, p)
+        return dict(delta_knots=d, delta_support=float(info.get('support', 0.0)) if np.isfinite(d).all() else 0.0)
+    fb = _flow_stage(A, Ap, vA, vP, K, R_exp_b, p)
+    d, sup = _delta_fit(fa, fb, K, A.shape, p, weight=w)
+    return dict(delta_knots=d, delta_support=sup)
 
 
 def _finish(fa: dict, R: np.ndarray, info: dict, K, shape, R_exp) -> dict:
@@ -514,7 +836,18 @@ def _finish(fa: dict, R: np.ndarray, info: dict, K, shape, R_exp) -> dict:
             conf = float(0.8 * c_e)
             method = 1
     err = _logm(R_exp.T @ R)
-    return dict(rotvec=rv, rotvec_flow=_logm(fa['R_flow']), err=err, conf=conf, inlier_frac=inl,
+    y_eff = np.asarray(info.get('y_eff', np.full(3, np.nan)), dtype=np.float64)
+    if method == 1 or not np.all(np.isfinite(y_eff)):
+        y_eff = np.full(3, np.nan)
+    extra = {}
+    if 'band_R' in info:
+        bR = np.asarray(info['band_R'])
+        be = np.full(bR.shape, np.nan)
+        for b in range(len(bR)):
+            if np.all(np.isfinite(bR[b])) and method == 0:
+                be[b] = _logm(R_exp.T @ _rotm(bR[b]))
+        extra = dict(band_err=be, band_y=np.asarray(info['band_y'], np.float64))
+    return dict(**extra, rotvec=rv, rotvec_flow=_logm(fa['R_flow']), err=err, conf=conf, inlier_frac=inl, y_eff=y_eff,
                 parallax_px=fa['parallax_px'], sigma_px=sigma_px, agree_px=agree,
                 support=info['support'], converged=info['converged'], gain=info.get('gain', 1.0),
                 n_pix=info['n'], method=method, **epi)
@@ -698,6 +1031,9 @@ def _chunk_job(payload):
                                 coarse=fa[i]['inlier_frac'] < 0.5)
         res = _finish(fa[i], R, info, K, imgs[i].shape, Rexp[i])
         res.update(k0=int(ks[i]), k1=int(ks[i + 1]), expected=_logm(Rexp[i]))
+        if p.delta_flow and i >= 1 and ks[i - 1] == ks[i] - 1:
+            res.update(_delta(imgs[i], imgs[i + 1], imgs[i - 1], vs[i], vs[i + 1], vs[i - 1], K, R, info, fa[i],
+                              np.asarray(Rexp[i]), np.asarray(Rexp[i - 1]).T, w, p))
         out.append(res)
     if out:
         cpu = (time.process_time() - c0) / len(out)
@@ -898,6 +1234,10 @@ def measure_residuals(frames: Iterable, K: np.ndarray, expected_rel_q=None,
         R, info = _direct_stage(A, B, vA, vB, K, fa['R_flow'], w, p, coarse=fa['inlier_frac'] < 0.5)
         res = _finish(fa, R, info, K, A.shape, R_exp)
         res.update(k0=k0, k1=k1, expected=_logm(R_exp))
+        if p.delta_flow and (i - 1) in buf and buf[i - 1][0] == k0 - 1:
+            km, Am, vm = buf[i - 1]
+            res.update(_delta(A, B, Am, vA, vB, vm, K, R, info, fa, R_exp,
+                              _exp_matrix(expected_rel_q, i - 1, km, k0).T, w, p))
         return i, res
 
     t_a = t_c = 0.0
@@ -923,7 +1263,7 @@ def measure_residuals(frames: Iterable, K: np.ndarray, expected_rel_q=None,
             t_a += t1 - t0
             for j in [j for j in fa_res if j < i1 - r]:
                 del fa_res[j]
-            for j in [j for j in buf if j < i1]:
+            for j in [j for j in buf if j < i1 - 1]:
                 del buf[j]
             if progress is not None:
                 progress(i1)
@@ -951,12 +1291,21 @@ def _pack(res_list: list, K: np.ndarray, elapsed: float, timing: dict) -> dict:
     if cpu > 0:
         timing = dict(timing, worker_cpu_s=cpu, pairs_per_worker_cpu_s=P / cpu,
                       pool_utilization=cpu / max(elapsed * (timing.get('workers') or 1), 1e-9))
-    return dict(k0=np.array([rr['k0'] for rr in res_list], dtype=np.int64),
+    bands = {}
+    if P and any('delta_knots' in rr for rr in res_list):
+        nk = next(len(rr['delta_knots']) for rr in res_list if 'delta_knots' in rr)
+        bands['delta_knots'] = np.array([rr.get('delta_knots', np.full((nk, 3), np.nan)) for rr in res_list],
+                                        dtype=np.float64)
+        bands['delta_support'] = np.array([rr.get('delta_support', 0.0) for rr in res_list], dtype=np.float64)
+    if P and 'band_err' in res_list[0]:
+        bands.update(band_err=np.array([rr['band_err'] for rr in res_list], dtype=np.float64),
+                     band_y=np.array([rr['band_y'] for rr in res_list], dtype=np.float64))
+    return dict(**bands, k0=np.array([rr['k0'] for rr in res_list], dtype=np.int64),
                 k1=np.array([rr['k1'] for rr in res_list], dtype=np.int64),
                 rotvec=stack('rotvec', 3), err_rotvec=stack('err', 3), expected_rotvec=stack('expected', 3),
                 rotvec_flow=stack('rotvec_flow', 3), conf=stack('conf'), inlier_frac=stack('inlier_frac'),
                 parallax_px=stack('parallax_px'), sigma_px=stack('sigma_px'), agree_px=stack('agree_px'),
-                support=stack('support'), gain=stack('gain'), method=stack('method'),
+                support=stack('support'), gain=stack('gain'), method=stack('method'), y_eff=np.array([rr.get('y_eff', np.full(3, np.nan)) for rr in res_list], dtype=np.float64).reshape(-1, 3),
                 epi_conf=stack('epi_conf'), epi_inlier_frac=stack('epi_inlier_frac'),
                 epi_sigma_px=stack('epi_sigma_px'), epi_agree_px=stack('epi_agree_px'),
                 px_per_rad=float(0.5 * (K[0, 0] + K[1, 1])),

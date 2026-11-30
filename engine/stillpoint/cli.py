@@ -54,6 +54,7 @@ def cmd_analyze(a):
                         processes=a.processes, keep_cache=a.keep_cache, luma_cache=not a.no_cache,
                         horizon_lock=v5['horizon_lock'], roll_limit_deg=v5['roll_limit_deg'],
                         mesh_residual=v5['mesh'], fill=v5['fill'], fill_overscan=v5['fill_overscan'],
+                        optical=v5['optical'],
                         synth_blur=v5['synth_blur'], blur_smooth_w=v5['blur_smooth'])
 
     def prog(stage, frac, msg):
@@ -157,6 +158,9 @@ def main(argv=None):
     p.add_argument('--mesh', action='store_true', default=None,
                    help='parallax-aware mesh residual (mesh.py) on the final plan')
     p.add_argument('--no-mesh', dest='mesh', action='store_false')
+    p.add_argument('--optical', action='store_true', default=None,
+                   help='engine v8 optical closed loop (three-frame delta measurement, per-row-band fold)')
+    p.add_argument('--no-optical', dest='optical', action='store_false')
     p.add_argument('--fill', action='store_true', default=None,
                    help='full-frame border fill from neighbouring frames (fill.py; default overscan 0.06; '
                         'on by default for the DJI O3)')

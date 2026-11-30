@@ -222,6 +222,22 @@ flight 0 (preview confidence 0.1-0.3), and on DJI_0028 38-58 an unisolated versi
 but its neighbours in the same 15-20 Hz vibration then stood out (jumps 3 -> 4, calm +19 %; with mesh 4 -> 2, calm
 +6 %), hence the isolation test, after which no gate window has a candidate left to fix.
 
+### 4.4 Engine v8 (2026-11-29): optical closed loop
+
+| option | default | what | where |
+|---|---|---|---|
+| `optical` | off; **on for DJI O3** (`app_bridge.CAMERA_OPTION_DEFAULTS`) | bundle `pipeline.OPTICAL_PRESET`: `fold_delta`, `fold_bands=3`, `delta_xover_hz=4`, `delta_support_lo/hi=0.4/0.7`, `closed_loop_iters=3` and the convergence floors off (`floor_px`, `refine_floor_px`, `inc_min_px`, `inc_rel_min`, `min_improve` = 0, `refine_max_frac` = 1); on OA4 / O4 Pro it also turns the loop on (`loop_iters_oa4=-1`) | `pipeline.apply_optical` |
+| `fold_delta` | off | measure the three-frame DELTA of the residual rotation (`ResidualParams.delta_flow`): forward k->k+1 plus backward k->k-1 flow of the middle frame, so constant-velocity parallax cancels; row-quadratic rotation model reported at `delta_knots_yn` (-0.35, 0, 0.35); `pipeline.delta_dense` integrates each knot (`weighted_integrate`) and takes the part below `delta_xover_hz` from the single-pair fit. `ResidualParams.delta_method`: `flow` (DIS, default), `direct` (photometric, slower), `klt` (corners) | `residual._delta_fit`, `_delta_direct`, `_delta_klt` |
+| `fold_bands`, `band_strength` | 0, 1.0 | per-row-band fold: one fold per row knot, each knot placed at its SOURCE-row time (`measurement_time_offsets`), merged into one `BandCorrection` (several knots per record); without `fold_delta` the bands come from a single-pair ESM step per band (`ResidualParams.n_bands`; noisy in the sky, not used) | `pipeline._fold_bands` |
+| `fold_time_align` | off | frame fold with each measurement at the source-row time of the fit's row centre of mass (`y_eff` from `residual._esm`) | `pipeline.measurement_time_offsets` |
+| `delta_support_lo/hi` | 0 (off) | a pair whose delta fit has support >= lo is trusted even when the parallax-sensitive single-pair confidence is low | `pipeline.delta_dense` |
+| `imu_hf_hz`, `imu_hf_gain` | 0, 1 | diagnostics: scale the attitude above imu_hf_hz | `plan_build.attenuate_imu_hf` |
+
+Evidence (`work/gate/v8_optical/decision.md`, 10 O3 + 5 OA4 window analyses, ProRes, same judge): O3 vs the v7 default
+HF -16 %, calm -14 %, 8-30 Hz -29 %, roll -23 %, 8-30 Hz roll -33 %, jello / wobble tie, jumps > 1 px 27 -> 21,
+~2.5x analysis time; vs Gyroflow 1.7.0 optical 50 %: HF and 2-8 Hz now tie, Gyroflow still wins calm (1.44x),
+8-30 Hz (1.94x), 8-30 Hz roll (3.2x). OA4 with the loop on is worse (8-30 Hz +27 %, roll +49 %): no OA4 default.
+
 ## 5. Evaluation (M1 gate)
 
 Clips/windows (same as `work/baseline/baseline_table.md`): DJI_0025 15–40 s, DJI_0028 8–33 s,

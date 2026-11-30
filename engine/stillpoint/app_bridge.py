@@ -16,6 +16,7 @@ from them). Today: timing self-calibration on for every camera; full-frame fill 
     --horizon-lock [S]  horizon lock v2, strength S 0..1 (bare flag = 1.0, 0 = off); --roll-limit DEG keeps bank up
                         to DEG (0 = fully level)
     --fill / --no-fill  full-frame border fill (neighbouring frames; overscan --fill-overscan, default 0.06)
+    --optical / --no-optical  engine v8 optical closed loop (three-frame delta measurement, per-row-band fold)
     --mesh / --no-mesh  parallax mesh residual ("Max quality": two extra tracking passes; ~+40 % analysis time on
                         the O3, ~5-7x on OA4 / O4 Pro)
     --synth-blur MODE   synthetic shutter sidecar plan.spblur ('auto' | 'angle'); render uses it automatically
@@ -619,6 +620,7 @@ def _engine_has_horizon_lock() -> bool:
 #                           roll_limit_deg                    'Bank limit' slider (0-45 deg, 0 = fully level)
 #   fill                    fill, fill_overscan               'Full-frame fill' switch
 #   mesh                    mesh_residual                     'Max quality' switch
+#   optical                 optical (pipeline.OPTICAL_PRESET) (no app control yet; engine v8 closed loop)
 #   timecal                 timecal                           readout only ('Timing auto-calibration')
 #   blur                    synth_blur                        (not in the app)
 
@@ -633,8 +635,12 @@ def _engine_has_horizon_lock() -> bool:
 #   DJI O3: full-frame fill -- HF -14.5 % [-24, -4], 2-8 Hz -15.7 %, roll -7.9 %, jumps >1 px 13 -> 8, nothing worse,
 #           +0-3 % analysis time. OA4 / O4 Pro: fill does not pass (O4 Pro calm +11.7 %), so no entry.
 #   Mesh ('Max quality') is not a default on any camera (O3: no decisive HF edge over fill, more >1 px jumps, slower).
+#   Engine v8 optical closed loop (work/gate/v8_optical, 2026-11-29, 10 O3 + 5 OA4 window analyses, ProRes, same judge):
+#           DJI O3 vs the v7 default: HF -16 % [-25, -6], calm -14 %, 8-30 Hz -29 %, roll -23 %, 8-30 Hz roll -33 %,
+#           jello / row / corner wobble tie, jumps >1 px 27 -> 21; ~2.5x analysis time. OA4: worse (8-30 Hz +27 %,
+#           roll +49 %, calm x2) -> no entry (its loop stays off).
 CAMERA_OPTION_DEFAULTS: dict[str, dict] = {
-    'DJI O3': {'fill': True, 'fill_overscan': 0.06},
+    'DJI O3': {'fill': True, 'fill_overscan': 0.06, 'optical': True},
 }
 
 # Caveats the app shows next to an option for a camera (engine knowledge, one short sentence).
@@ -647,7 +653,7 @@ FILL_OVERSCAN_ON = 0.06          # fill_overscan with --fill when not given (the
 ROLL_LIMIT_RANGE = (0.0, 45.0)   # 'Bank limit' slider, degrees
 # analysis time relative to the same run without the option (pre-flight estimates): mesh = two extra tracking passes
 # (+41 % on DJI_0027, +138 s on DJI_0034 under load, 2026-09-30); fill = selection + alignment (+2.5-25 s per clip)
-OPTION_TIME_FACTORS = {'mesh': 1.4, 'fill': 1.05}
+OPTION_TIME_FACTORS = {'mesh': 1.4, 'fill': 1.05, 'optical': 2.5}   # optical: v8 gate, O3 window analyses x2.3-2.8
 # ... per camera (substring of Telemetry.camera). The mesh stage adds ~26-34 ms per frame whatever the camera, so the
 # factor depends on how heavy the default analysis is: O3 (closed loop) x1.3-1.5, OA4 / O4 Pro (light) x5-7
 # (gate v6: OA4_0012 962 s vs 145 s clean; O4_0004 673 s vs 95 s under load; OA4 fill 185 s vs 145 s).
@@ -677,6 +683,7 @@ def option_defaults(camera: Optional[str] = None) -> dict:
              fill=bool(getattr(p, 'fill', False)),
              fill_overscan=float(getattr(p, 'fill_overscan', 0.0) or 0.0) or FILL_OVERSCAN_ON,
              mesh=bool(getattr(p, 'mesh_residual', False)),
+             optical=bool(getattr(p, 'optical', False)),
              timecal=bool(getattr(p, 'timecal', False)),
              synth_blur=str(getattr(p, 'synth_blur', 'off') or 'off'))
     d.update(_camera_match(camera, CAMERA_OPTION_DEFAULTS))
@@ -690,7 +697,8 @@ def option_support() -> dict:
     from .pipeline import AnalyzeParams
     p = AnalyzeParams()
     return dict(horizon=bool(_engine_has_horizon_lock() and hasattr(p, 'roll_limit_deg')), fill=hasattr(p, 'fill'),
-                mesh=hasattr(p, 'mesh_residual'), timecal=hasattr(p, 'timecal'), blur=hasattr(p, 'synth_blur'))
+                mesh=hasattr(p, 'mesh_residual'), timecal=hasattr(p, 'timecal'), blur=hasattr(p, 'synth_blur'),
+                optical=hasattr(p, 'optical'))
 
 
 def exclusive_pairs() -> list[list[str]]:
@@ -767,6 +775,7 @@ def resolve_options(a, camera: Optional[str]) -> dict:
                 fill_overscan=(float(opt('fill_overscan')) if opt('fill_overscan') is not None
                                else (d['fill_overscan'] if fill else 0.0)),
                 mesh=d['mesh'] if opt('mesh') is None else bool(opt('mesh')),
+                optical=d.get('optical', False) if opt('optical') is None else bool(opt('optical')),
                 synth_blur=opt('synth_blur') or d['synth_blur'],
                 blur_smooth=float(opt('blur_smooth') or 0.0),
                 timecal=timecal)
@@ -1016,7 +1025,7 @@ def cmd_analyze(a) -> dict:
             prm.roll_limit_deg = v5['roll_limit_deg']
         else:
             prm.smooth_overrides = dict(prm.smooth_overrides or {}, horizon_lock=True)
-    fields = dict(fill=v5['fill'], fill_overscan=v5['fill_overscan'], mesh_residual=v5['mesh'],
+    fields = dict(fill=v5['fill'], fill_overscan=v5['fill_overscan'], mesh_residual=v5['mesh'], optical=v5['optical'],
                   synth_blur=v5['synth_blur'], blur_smooth_w=v5['blur_smooth'], timecal=v5['timecal'])
     for k, v in fields.items():
         if hasattr(prm, k):
@@ -1047,13 +1056,13 @@ def cmd_analyze(a) -> dict:
                   crop_area=None if a.crop_area is None or fov_used is not None else float(a.crop_area),
                   horizon_lock=v5['horizon_lock'] > 0, loop_iters=int(a.loop_iters),
                   horizon_strength=v5['horizon_lock'], roll_limit_deg=v5['roll_limit_deg'],
-                  fill=v5['fill'], fill_overscan=v5['fill_overscan'], mesh=v5['mesh'],
+                  fill=v5['fill'], fill_overscan=v5['fill_overscan'], mesh=v5['mesh'], optical=v5['optical'],
                   synth_blur=v5['synth_blur'], blur_smooth=v5['blur_smooth'], timecal=v5['timecal'])
     if sf or mf:
         params['window'] = [sf, mf]
     if dry:
         keys = ('smoothness', 'out_fx', 'crop_area', 'closed_loop_iters', 'horizon_lock', 'roll_limit_deg', 'fill',
-                'fill_overscan', 'mesh_residual', 'synth_blur', 'blur_smooth_w', 'timecal', 'processes',
+                'fill_overscan', 'mesh_residual', 'optical', 'synth_blur', 'blur_smooth_w', 'timecal', 'processes',
                 'max_workers_measure', 'start_frame', 'max_frames')
         return dict(dry_run=True, params=params, analyze_params={k: getattr(prm, k) for k in keys if hasattr(prm, k)},
                     smooth_overrides=dict(prm.smooth_overrides or {}))
@@ -1679,6 +1688,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--fill-overscan', type=float, default=None, metavar='F', help=f'with --fill (default {FILL_OVERSCAN_ON})')
     p.add_argument('--mesh', action=argparse.BooleanOptionalAction, default=None,
                    help='parallax mesh residual ("Max quality"; ~+40%% analysis time)')
+    p.add_argument('--optical', action=argparse.BooleanOptionalAction, default=None,
+                   help='engine v8 optical closed loop (three-frame delta, per-row-band fold; ~2-3x analysis time)')
     p.add_argument('--synth-blur', choices=('off', 'auto', 'angle'), default=None)
     p.add_argument('--blur-smooth', type=float, default=0.0, metavar='W')
     p.add_argument('--timecal', action=argparse.BooleanOptionalAction, default=None,

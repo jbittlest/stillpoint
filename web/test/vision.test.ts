@@ -5,8 +5,8 @@ import { describe, expect, it } from 'vitest';
 import type { Lens, Telemetry } from '../src/types';
 import { project, unproject } from '../src/lens';
 import { qexpInto, qmulInto, quatToMatInto } from '../src/so3';
-import { defaultMeasureParams, MatrixRows, MEAS_STRIDE, measureFrame, RowPredictor, solveSpd, type FramePoints } from '../src/vision/measure';
-import { applyCorrection, defaultFoldParams, foldVision, frameOrientations, weightedIntegrate } from '../src/vision/fold';
+import { defaultMeasureParams, MatrixRows, MEAS_STRIDE, measureFrame, N_KNOTS, RowPredictor, solveSpd, type FramePoints } from '../src/vision/measure';
+import { applyCorrection, defaultFoldParams, foldVision, frameOrientations, repairSpikes, stepsAt, weightedIntegrate } from '../src/vision/fold';
 import { Banded, butterSos, sosfiltfilt, Spline3 } from '../src/vision/dsp';
 
 const W = 960, H = 540, FPS = 60, RO = 0.012;
@@ -227,5 +227,59 @@ describe('vision fold without a gyro error (parallax only)', () => {
       expect(mx).toBeLessThan(0.2); // px (1080p-eq): residual parallax leak, no clip-end ringing
       expect(Math.sqrt(s2 / n)).toBeLessThan(0.06);
     } finally { ERR = 1; }
+  });
+});
+
+describe('vision one-frame spike repair', () => {
+  // per-pair error steps: smooth vibration (0.3 px at 9 Hz) + one isolated 1.5 px step at pair K; measured by the
+  // single pairs (+ smooth parallax drift) and, as their difference, by the three-frame deltas
+  const F = 240, K = 120, AX = 800, fs = 60;
+  const step = (k: number, spike: boolean) => [0.3 * Math.sin(2 * Math.PI * 9 * k / fs) / AX, 0.1 * Math.cos(2 * Math.PI * 7 * k / fs) / AX,
+    (k === K && spike ? 1.5 : 0) / AX];
+  const build = (spikeSingle: boolean, spikeDelta: boolean) => {
+    const meas = new Float64Array(F * MEAS_STRIDE).fill(NaN);
+    for (let k = 0; k + 1 < F; k++) {
+      const o = k * MEAS_STRIDE, s = step(k, spikeSingle), sd = step(k, spikeDelta), sdp = step(k - 1, spikeDelta);
+      meas[o] = 300; meas[o + 1] = 0.8; meas[o + 2] = 300; meas[o + 3] = 0.25;
+      for (let j = 0; j < N_KNOTS; j++) for (let c = 0; c < 3; c++) {
+        meas[o + 13 + 3 * j + c] = s[c] + (c === 0 ? 2 / AX : 0); // + constant-velocity parallax (no one-frame part)
+        meas[o + 4 + 3 * j + c] = k >= 1 ? sd[c] - sdp[c] : NaN;
+      }
+    }
+    return meas;
+  };
+  // the gyro's one-frame event at K (px, world): the gyro moved 3 px in one frame, the image says it left 1.5 px
+  const gvec = new Float64Array(3 * (F - 1));
+  gvec[3 * K + 2] = -3;
+  const run = (meas: Float64Array, g: Float64Array | null = gvec) => {
+    const total = Array.from({ length: N_KNOTS }, () => new Float64Array(3 * F));
+    const st = repairSpikes(total, meas, F, AX, fs, defaultFoldParams(), new Uint8Array(F - 1).fill(1), g);
+    return { n: st.length, k: st[0]?.k, px: st.length ? Math.hypot(st[0].d[0], st[0].d[1], st[0].d[2]) * AX : 0, z: st[0]?.d[2] ?? 0 };
+  };
+  it('removes an isolated step both the single pair and the deltas see, at a gyro event', () => {
+    const r = run(build(true, true));
+    expect(r.n).toBe(1);
+    expect(r.k).toBe(K);
+    expect(r.px).toBeGreaterThan(1.3); // the 1.5 px step, in the error's direction
+    expect(r.px).toBeLessThan(1.7);
+    expect(r.z).toBeGreaterThan(0);
+  });
+  it('leaves a single-pair spike the deltas do not confirm', () => {
+    expect(run(build(true, false)).n).toBe(0);
+  });
+  it('leaves a spike without a gyro one-frame event to explain it', () => {
+    expect(run(build(true, true), new Float64Array(3 * (F - 1))).n).toBe(0);
+  });
+});
+
+describe('vision correction steps', () => {
+  it('a step is 0 before t0, complete by t1 and fades out over decayS', () => {
+    const steps = [{ t0: 1, t1: 1.01, v: [0, 0, 0.002], decayS: 0.6 }];
+    const at = (t: number) => { const o = [0, 0, 0]; stepsAt(steps, t, o); return o[2]; };
+    expect(at(0.99)).toBe(0);
+    expect(at(1.005)).toBeCloseTo(0.001, 6);
+    expect(at(1.0101)).toBeCloseTo(0.002, 5);
+    expect(at(1.31)).toBeCloseTo(0.001, 5);
+    expect(at(1.62)).toBe(0);
   });
 });

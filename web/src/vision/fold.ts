@@ -11,10 +11,14 @@
  *      that equals the gyro's own one-frame event is the image refuting the gyro and is kept), weighted integration
  *      (untrusted pairs bridged), zero-phase high-pass (order 4, 1 Hz), smooth support weight, soft clamp, step limiter
  *      (no step larger than the gyro's own one-frame event allows), jump guard;
- *   3. the three knot series merged by time (frame time + readout x knot row) into one natural cubic spline.
+ *   3. one-frame spike repair (repairSpikes): a step the single pair still sees after the folds, confirmed by the
+ *      deltas, is added to the correction (the role of the desktop's jump guard re-measure, jumpguard.py);
+ *   4. the three knot series merged by time (frame time + readout x knot row) into one natural cubic spline.
  * Differences from the desktop: measurement on the original frames (no previews), so the integration runs in the
  * world frame (exact for the measured increments); folds 2+ are LINEAR (the measurement minus what the previous folds
- * applied; tracks do not depend on the plan), and there is no window-wise re-measure / acceptance.
+ * applied; tracks do not depend on the plan) and reuse fold 1's outlier decisions (re-running the Hampel test on the
+ * much smaller linear remainder flagged pairs fold 1 had followed, and bridging them put back one-frame steps: the
+ * DJI_0028 8-33 jumps of web v8), and there is no window-wise re-measure / acceptance.
  */
 import type { Telemetry } from '../types';
 import { OrientationSeries, qexpInto, qlogInto, qmulInto, qnormalizeInPlace } from '../so3';
@@ -50,13 +54,32 @@ export interface FoldParams {
   edgeFadeS: number;
   /** band knots = centre + bandStrength x (band - centre) (pipeline band_strength) */
   bandStrength: number;
+  /** folds 2+ re-run the outlier test on the (much smaller) remaining residual (else they reuse fold 1's outliers) */
+  refitOutliers: boolean;
+  /** the edge fade starts only at runs of >= this many seconds of untrusted pairs (0: any two) */
+  edgeGapS: number;
+  /** one-frame spike repair (repairSpikes): min size px (0 = off), z over the local level, delta agreement cos and
+   *  size ratio, max applied px, fade-out time s */
+  spikeMinPx: number;
+  spikeZ: number;
+  spikeCos: number;
+  spikeRatio: number;
+  spikeMaxPx: number;
+  spikeDecayS: number;
+  /** ... only at a gyro one-frame event >= spikeGyroMinPx whose residual (-event) points the spike's way
+   *  (cos >= spikeGyroCos; -1: no gyro condition) and spike <= spikeGyroGain x event + 0.5 px */
+  spikeGyroCos: number;
+  spikeGyroMinPx: number;
+  spikeGyroGain: number;
 }
 
 export function defaultFoldParams(): FoldParams {
   return { folds: 2, xoverHz: 4, hpHz: 1, hpOrder: 4, clampDeg: 0.5, confLo: 0.3, confMin: 0.6, supportLo: 0.4,
     supportHi: 0.7, singleLo: 0.3, singleHi: 0.7, lam: 0.01, anchorS: 0.3, supportMin: 0.25, outlierK: 5,
     outlierFloorPx: 0.15, jumpPx: 0.5, jumpSupport: 0.25, notchS: 0.2, stepFloorPx: 0.3, stepGyroGain: 1.5,
-    stepRelaxS: 0.2, explainGyro: true, edgeFadeS: 0.4, bandStrength: 1 };
+    stepRelaxS: 0.2, explainGyro: true, edgeFadeS: 0.4, bandStrength: 1, refitOutliers: false, edgeGapS: 0.1,
+    spikeMinPx: 0.4, spikeZ: 2, spikeCos: 0.85, spikeRatio: 0.5, spikeMaxPx: 3, spikeDecayS: 0.6,
+    spikeGyroCos: 0.5, spikeGyroMinPx: 0.3, spikeGyroGain: 3 };
 }
 
 export interface FoldContext {
@@ -76,6 +99,8 @@ export interface VisionCorrection {
   /** knot times (IMU timeline, ascending) and world-frame rotation vectors (n x 3) */
   t: Float64Array;
   v: Float64Array;
+  /** one-frame steps (repairSpikes), added to the spline: 0 before t0, ramped in to v by t1, faded out over decayS */
+  steps?: Array<{ t0: number; t1: number; v: number[]; decayS: number }>;
 }
 
 export interface FoldDiagnostics {
@@ -93,6 +118,7 @@ export interface FoldDiagnostics {
   jumpsFixed: number;
   gyroRefuted: number;
   folds: number;
+  spikesRepaired?: number;
   supportPct?: number[];
 }
 
@@ -381,14 +407,15 @@ export function deltaDense(meas: Float64Array, F: number, j: number, fs: number,
 
 /** closedloop.fold_residuals in the world frame for one knot series. rel (P x 3) -> correction (F x 3). */
 export function foldSeries(rel: Float64Array, w0: Float64Array, fs: number, p: FoldParams, axPx: number,
-                           gvec: Float64Array | null): { c: Float64Array; outliers: number; refuted: number; limited: number; jumps: number; support: Float64Array } {
+                           gvec: Float64Array | null, outMask?: Uint8Array): { c: Float64Array; outliers: number; refuted: number; limited: number; jumps: number; support: Float64Array; out: Uint8Array } {
   const P = w0.length, F = P + 1;
   const w = Float64Array.from(w0, (x, i) => (fin3(rel, 3 * i) ? x : 0));
   let trusted = 0; for (const x of w) if (x > 0) trusted++;
-  if (F < 3 || trusted < 2) return { c: new Float64Array(3 * F), outliers: 0, refuted: 0, limited: 0, jumps: 0, support: new Float64Array(F) };
+  if (F < 3 || trusted < 2) return { c: new Float64Array(3 * F), outliers: 0, refuted: 0, limited: 0, jumps: 0, support: new Float64Array(F), out: new Uint8Array(P) };
   const relz = Float64Array.from(rel, x => (Number.isFinite(x) ? x : 0));
   const pv = gvec && p.explainGyro ? Float64Array.from(gvec, x => -x) : null;
-  const { out, refuted } = p.outlierK > 0 ? rejectOutliers(relz, w, axPx, pv, p.outlierK, p.outlierFloorPx) : { out: new Uint8Array(P), refuted: 0 };
+  const { out, refuted } = outMask ? { out: outMask, refuted: 0 }
+    : p.outlierK > 0 ? rejectOutliers(relz, w, axPx, pv, p.outlierK, p.outlierFloorPx) : { out: new Uint8Array(P), refuted: 0 };
   let nOut = 0;
   for (let i = 0; i < P; i++) if (out[i]) { w[i] = 0; nOut++; }
   const eps = weightedIntegrate(relz, w, p.lam, fs, p.anchorS);
@@ -398,11 +425,22 @@ export function foldSeries(rel: Float64Array, w0: Float64Array, fs: number, p: F
   // fade the correction in / out over edgeFadeS from every such end (a synthetic parallax-only clip got 0.39 px there)
   {
     const L = Math.max(1, Math.round(p.edgeFadeS * fs));
+    // a frame is OFF inside a run of >= G untrusted pairs (G = 2: any frame between two untrusted pairs)
+    const G = Math.max(2, Math.round(p.edgeGapS * fs));
+    const off = new Uint8Array(F);
+    for (let a = 0; a < P;) {
+      if (w[a] > 0) { a++; continue; }
+      let b = a; while (b + 1 < P && !(w[b + 1] > 0)) b++;
+      if (b - a + 1 >= G || a === 0 || b === P - 1) for (let i = a + 1; i <= b; i++) off[i] = 1;
+      if (a === 0) off[0] = 1;
+      if (b === P - 1) off[P] = 1;
+      a = b + 1;
+    }
     const dist = new Float64Array(F).fill(Infinity);
     let last = -1;
-    for (let i = 0; i < F; i++) { const on = i < P ? w[i] > 0 || (i > 0 && w[i - 1] > 0) : w[P - 1] > 0; if (!on) last = i; dist[i] = i - last; }
+    for (let i = 0; i < F; i++) { if (off[i]) last = i; dist[i] = i - last; }
     last = F;
-    for (let i = F - 1; i >= 0; i--) { const on = i < P ? w[i] > 0 || (i > 0 && w[i - 1] > 0) : w[P - 1] > 0; if (!on) last = i; dist[i] = Math.min(dist[i], last - i); }
+    for (let i = F - 1; i >= 0; i--) { if (off[i]) last = i; dist[i] = Math.min(dist[i], last - i); }
     for (let i = 0; i < F; i++) wf[i] *= smoothstep((dist[i] - 1) / L);
   }
   let c: Float64Array = new Float64Array(3 * F);
@@ -427,7 +465,86 @@ export function foldSeries(rel: Float64Array, w0: Float64Array, fs: number, p: F
     const r = jumpGuard(c, sup, axPx, fs, p.jumpPx, p.jumpSupport, p.notchS);
     c = r.c; jumps = r.fixed;
   }
-  return { c, outliers: nOut, refuted, limited, jumps, support: wf };
+  return { c, outliers: nOut, refuted, limited, jumps, support: wf, out };
+}
+
+/**
+ * One-frame spike repair after the folds (on the centre knot). The remaining single-pair residual
+ * r_k = single_k - (T_k+1 - T_k); its deviation from the +-3 neighbour median is the one-frame error the image still
+ * sees (a lasting step at pair k). Parallax is smooth from frame to frame, so this deviation is parallax-robust even
+ * where the single fit's inlier fraction is low (fast, low flight), where the fold's weights fade the correction out.
+ * It is cross-checked against the three-frame deltas (an impulse I at pair k leaves +I at middle frame k and -I at
+ * k+1): accepted only when both agree in direction and size, the spike stands out from the local level and a gyro
+ * one-frame event explains it (the residual it would leave points the spike's way: the image refuting the gyro, as
+ * jumpguard.py requires of the plan's own event; without it the step limiter's choice stands). The
+ * accepted step (world rad) becomes a VisionCorrection step: it ramps in within the readout gap between frames k and
+ * k+1 (every row of frame k+1 sees all of it, no row of frame k any: frame-rigid, and outside the knot spline, whose
+ * natural-cubic ringing around a step would bend the rows of the neighbouring frames = jello) and fades out over
+ * spikeDecayS with a raised cosine (as jumpguard.py: the return is < 1 Hz).
+ */
+export function repairSpikes(total: Float64Array[], meas: Float64Array, F: number, ax: number, fs: number, p: FoldParams,
+                             measured: Uint8Array, gvec: Float64Array | null): Array<{ k: number; d: number[] }> {
+  const P = F - 1, centre = N_KNOTS >> 1, half = 3;
+  if (P < 2 * half + 8 || !(p.spikeMinPx > 0)) return [];
+  const devOf = (j: number) => {
+    const T = total[j], r = new Float64Array(3 * P).fill(NaN), rd = new Float64Array(3 * F).fill(NaN);
+    for (let k = 0; k < P; k++) if (measured[k] && fin3(meas, sIdx(k, j)))
+      for (let c = 0; c < 3; c++) r[3 * k + c] = (meas[sIdx(k, j) + c] - (T[3 * k + 3 + c] - T[3 * k + c])) * ax;
+    for (let k = 1; k < P; k++) if (nD(meas, k) > 0 && fin3(meas, dIdx(k, j)))
+      for (let c = 0; c < 3; c++) rd[3 * k + c] = (meas[dIdx(k, j) + c] - (T[3 * k + 3 + c] - 2 * T[3 * k + c] + T[3 * k - 3 + c])) * ax;
+    const dev = new Float64Array(3 * P).fill(NaN), buf: number[] = [];
+    for (let k = 0; k < P; k++) {
+      if (!Number.isFinite(r[3 * k])) continue;
+      for (let c = 0; c < 3; c++) {
+        buf.length = 0;
+        for (let i = k - half; i <= k + half; i++) if (i !== k && i >= 0 && i < P && Number.isFinite(r[3 * i + c])) buf.push(r[3 * i + c]);
+        if (buf.length < half) break;
+        buf.sort((a, b) => a - b);
+        const m = buf.length % 2 ? buf[buf.length >> 1] : 0.5 * (buf[(buf.length >> 1) - 1] + buf[buf.length >> 1]);
+        dev[3 * k + c] = r[3 * k + c] - m;
+      }
+    }
+    return { dev, rd };
+  };
+  const C = devOf(centre);
+  const mag = Float64Array.from({ length: P }, (_, k) => Math.hypot(C.dev[3 * k], C.dev[3 * k + 1], C.dev[3 * k + 2]));
+  const accept: number[] = [];
+  const lv: number[] = [];
+  for (let k = 1; k + 1 < P; k++) {
+    const m = mag[k];
+    if (!(m > p.spikeMinPx)) continue;
+    lv.length = 0;
+    for (let i = k - 30; i <= k + 30; i++) if (i >= 0 && i < P && Math.abs(i - k) > 2 && Number.isFinite(mag[i])) lv.push(mag[i]);
+    lv.sort((a, b) => a - b);
+    const level = lv.length ? lv[lv.length >> 1] : 0;
+    if (m < p.spikeZ * level) continue;
+    // the deltas' view of an impulse at pair k: (rd_k - rd_k+1) / 2
+    const iv = [0, 1, 2].map(c => 0.5 * (C.rd[3 * k + c] - C.rd[3 * k + 3 + c]));
+    const ni = Math.hypot(iv[0], iv[1], iv[2]);
+    if (!Number.isFinite(ni)) continue;
+    const cos = (iv[0] * C.dev[3 * k] + iv[1] * C.dev[3 * k + 1] + iv[2] * C.dev[3 * k + 2]) / Math.max(ni * m, 1e-12);
+    if (cos < p.spikeCos || ni < p.spikeRatio * m || ni > m / p.spikeRatio) continue;
+    // ... at a one-frame event of the gyro (pair k or a neighbour) that would leave this residual: the image
+    // refuting the gyro, as in the outlier test (pred = -gyro event). No gyro event: not repaired.
+    if (p.spikeGyroCos > -1) {
+      if (!gvec) continue;
+      let ok = false;
+      for (let i = k - 1; i <= k + 1; i++) {
+        if (i < 0 || i >= P) continue;
+        const gx = -gvec[3 * i], gy = -gvec[3 * i + 1], gz = -gvec[3 * i + 2], gn = Math.hypot(gx, gy, gz);
+        if (gn < p.spikeGyroMinPx) continue;
+        const cg = (gx * C.dev[3 * k] + gy * C.dev[3 * k + 1] + gz * C.dev[3 * k + 2]) / Math.max(gn * m, 1e-12);
+        if (cg >= p.spikeGyroCos && m <= p.spikeGyroGain * gn + 0.5) { ok = true; break; }
+      }
+      if (!ok) continue;
+    }
+    accept.push(k);
+  }
+  return accept.map(k => {
+    const d = [0, 1, 2].map(c => C.dev[3 * k + c]);
+    const n = Math.hypot(d[0], d[1], d[2]), sc = (n > p.spikeMaxPx ? p.spikeMaxPx / n : 1) / ax;
+    return { k, d: d.map(x => x * sc) };
+  });
 }
 
 /** RMS (px) of the > 2 Hz part of the integrated centre-knot error path (closedloop.hf_path_px, trusted pairs only). */
@@ -473,6 +590,7 @@ export function foldVision(meas0: Float64Array, ctx: FoldContext, p: FoldParams 
   if (sp.length) diag.supportPct = [0.1, 0.5, 0.9].map(q => sp[Math.min(sp.length - 1, Math.floor(q * sp.length))]);
   if (nt < 16) return { corr: { t: new Float64Array(0), v: new Float64Array(0) }, diag };
   const centre = N_KNOTS >> 1;
+  const masks: Array<Uint8Array | undefined> = new Array(N_KNOTS);
   for (let fold = 0; fold < Math.max(1, p.folds); fold++) {
     // remaining measurement = measured - what the correction so far explains (linear model)
     const m = Float64Array.from(meas0);
@@ -486,12 +604,17 @@ export function foldVision(meas0: Float64Array, ctx: FoldContext, p: FoldParams 
     for (let j = 0; j < N_KNOTS; j++) {
       const rel = deltaDense(m, F, j, fs, wpair, deltaOk, measured, p.xoverHz);
       if (j === centre && fold === 0) diag.hfBeforePx = hfPathPx(rel, wpair, fs, ax);
-      const r = foldSeries(rel, wpair, fs, p, ax, gvec);
+      const r = foldSeries(rel, wpair, fs, p, ax, gvec, p.refitOutliers ? undefined : masks[j]);
+      if (fold === 0) masks[j] = r.out;
       for (let i = 0; i < 3 * F; i++) total[j][i] += r.c[i];
       if (j === centre) { diag.outliers += r.outliers; diag.stepsLimited += r.limited; diag.jumpsFixed += r.jumps; diag.gyroRefuted += r.refuted; }
     }
     diag.folds = fold + 1;
   }
+  // (never across a shot boundary)
+  const starts = new Set((ctx.segments ?? []).map(([a]) => a));
+  const spikes = repairSpikes(total, meas0, F, ax, fs, p, measured, gvec).filter(({ k }) => !starts.has(k + 1));
+  diag.spikesRepaired = spikes.length;
   {
     // remaining (linear) after all folds, centre knot
     const m = Float64Array.from(meas0);
@@ -520,7 +643,21 @@ export function foldVision(meas0: Float64Array, ctx: FoldContext, p: FoldParams 
   }
   diag.corrRmsPx = Math.sqrt(s2 / Math.max(tt.length, 1)) * ax;
   diag.corrMaxDeg = mx * 180 / Math.PI;
-  return { corr: { t: Float64Array.from(tt), v: Float64Array.from(vv) }, diag };
+  const steps = spikes.map(({ k, d }) => {
+    let t0 = ctx.frameT[k] + 0.5 * ctx.readoutS, t1 = ctx.frameT[k + 1] - 0.5 * ctx.readoutS;
+    if (!(t1 > t0)) t0 = t1 = 0.5 * (ctx.frameT[k] + ctx.frameT[k + 1]);
+    return { t0, t1, v: d, decayS: p.spikeDecayS };
+  });
+  return { corr: { t: Float64Array.from(tt), v: Float64Array.from(vv), steps }, diag };
+}
+
+/** Sum of the correction's one-frame steps at time tq (world rad) into out (added). */
+export function stepsAt(steps: NonNullable<VisionCorrection['steps']>, tq: number, out: Float64Array | number[]): void {
+  for (const s of steps) {
+    if (tq <= s.t0 || tq >= s.t1 + s.decayS) continue;
+    const f = tq < s.t1 ? smoothstep((tq - s.t0) / (s.t1 - s.t0)) : 0.5 * (1 + Math.cos(Math.PI * (tq - s.t1) / s.decayS));
+    out[0] += f * s.v[0]; out[1] += f * s.v[1]; out[2] += f * s.v[2];
+  }
 }
 
 /** A copy of the telemetry with the correction applied to every IMU orientation: q' = Exp(d(t)) q. */
@@ -530,6 +667,7 @@ export function applyCorrection(tel: Telemetry, corr: VisionCorrection): Telemet
   const n = tel.imuT.length, q = new Float64Array(4 * n), d = new Float64Array(3), e = new Float64Array(4);
   for (let i = 0; i < n; i++) {
     sp.at(tel.imuT[i], d, 0);
+    if (corr.steps?.length) stepsAt(corr.steps, tel.imuT[i], d);
     qexpInto(e, 0, d[0], d[1], d[2]);
     qmulInto(q, 4 * i, e, 0, tel.imuQ, 4 * i);
     qnormalizeInPlace(q, 4 * i);

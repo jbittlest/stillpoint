@@ -10,8 +10,8 @@ export function fillDefaultFor(camera: string | null | undefined): boolean {
   return /^DJI O3\b/.test(camera ?? '');
 }
 
-/** "Max smoothness" (vision second pass) default per camera, as the desktop engine v8 (app_bridge.CAMERA_OPTION_DEFAULTS
- *  optical): on for the DJI O3 only (on the Osmo Action 4 the closed loop made the result worse). */
+/** "Max smoothness" (vision second pass) default per camera: on for the DJI O3 only. On the O4 Pro / Osmo Action 4
+ *  (1 kHz attitude) web v9's reliability gate keeps the pass harmless but it does not help there (work/gate/web_v9). */
 export function visionDefaultFor(camera: string | null | undefined): boolean {
   return /^DJI O3\b/.test(camera ?? '');
 }

@@ -11,6 +11,10 @@
  *      that equals the gyro's own one-frame event is the image refuting the gyro and is kept), weighted integration
  *      (untrusted pairs bridged), zero-phase high-pass (order 4, 1 Hz), smooth support weight, soft clamp, step limiter
  *      (no step larger than the gyro's own one-frame event allows), jump guard;
+ *   2b. reliability weighting (web v9, reliabilityGains): the two diagonal quadrant pairs of the image are folded on
+ *      their own; their disagreement is the measurement's own error, per frequency band and over time. An overall
+ *      trust gate fades the whole correction out where the image mostly measures its own error (the 1 kHz-attitude
+ *      cameras), and a fraction (relBandK) of the per-band Wiener suppression is applied;
  *   3. one-frame spike repair (repairSpikes): a step the single pair still sees after the folds, confirmed by the
  *      deltas, is added to the correction (the role of the desktop's jump guard re-measure, jumpguard.py);
  *   4. the three knot series merged by time (frame time + readout x knot row) into one natural cubic spline.
@@ -23,7 +27,7 @@
 import type { Telemetry } from '../types';
 import { OrientationSeries, qexpInto, qlogInto, qmulInto, qnormalizeInPlace } from '../so3';
 import { Banded, butterSos, filtfilt3, hannSmooth, medianFilterNearest, runningMean, runningNanMedian, smoothstep, Spline3 } from './dsp';
-import { KNOTS_YN, MEAS_STRIDE, N_KNOTS } from './measure';
+import { HALF_OFFSET, KNOTS_YN, MEAS_STRIDE, N_KNOTS } from './measure';
 
 export interface FoldParams {
   folds: number;
@@ -71,15 +75,28 @@ export interface FoldParams {
   spikeGyroCos: number;
   spikeGyroMinPx: number;
   spikeGyroGain: number;
+  /** reliability weighting (reliabilityGains): per frequency band, the correction is scaled by the Wiener gain
+   *  1 - relK x noise / power, noise = the disagreement of the two image halves' own folds; 0 = off */
+  relK: number;
+  /** band edges (Hz) of the reliability weighting, and the local power window (s, at least 4 cycles of the band) */
+  relBands: number[];
+  relWinS: number;
+  /** overall trust gate: power-weighted mean gain over relGateS s; the correction fades out below relGateLo */
+  relGateLo: number;
+  relGateHi: number;
+  relGateS: number;
+  /** how much of the per-band suppression is applied (0: the overall gate only, 1: the full Wiener gains) */
+  relBandK: number;
 }
 
 export function defaultFoldParams(): FoldParams {
-  return { folds: 2, xoverHz: 4, hpHz: 1, hpOrder: 4, clampDeg: 0.5, confLo: 0.3, confMin: 0.6, supportLo: 0.4,
-    supportHi: 0.7, singleLo: 0.3, singleHi: 0.7, lam: 0.01, anchorS: 0.3, supportMin: 0.25, outlierK: 5,
+  return { folds: 2, xoverHz: 4, hpHz: 1, hpOrder: 4, clampDeg: 0.5, confLo: 0.3, confMin: 0.6, supportLo: 0.1,
+    supportHi: 0.3, singleLo: 0.3, singleHi: 0.7, lam: 0.01, anchorS: 0.3, supportMin: 0.25, outlierK: 5,
     outlierFloorPx: 0.15, jumpPx: 0.5, jumpSupport: 0.25, notchS: 0.2, stepFloorPx: 0.3, stepGyroGain: 1.5,
     stepRelaxS: 0.2, explainGyro: true, edgeFadeS: 0.4, bandStrength: 1, refitOutliers: false, edgeGapS: 0.1,
     spikeMinPx: 0.4, spikeZ: 2, spikeCos: 0.85, spikeRatio: 0.5, spikeMaxPx: 3, spikeDecayS: 0.6,
-    spikeGyroCos: 0.5, spikeGyroMinPx: 0.3, spikeGyroGain: 3 };
+    spikeGyroCos: 0.5, spikeGyroMinPx: 0.3, spikeGyroGain: 3, relK: 1, relBands: [2, 4, 8, 16], relWinS: 2,
+    relGateLo: 0.5, relGateHi: 0.8, relGateS: 4, relBandK: 0.3 };
 }
 
 export interface FoldContext {
@@ -120,6 +137,8 @@ export interface FoldDiagnostics {
   folds: number;
   spikesRepaired?: number;
   supportPct?: number[];
+  /** reliability weighting: mean gain per band (low to high), then the mean overall trust gate */
+  relGain?: number[];
 }
 
 // ───────────────────────────── closedloop.py pieces ─────────────────────────────
@@ -547,6 +566,92 @@ export function repairSpikes(total: Float64Array[], meas: Float64Array, F: numbe
   });
 }
 
+/**
+ * Reliability weighting (web v9): how far the image measurement can be trusted, per frequency band and over time,
+ * measured against itself. The two diagonal quadrant pairs of the image are measured and folded on their own
+ * (measure.ts halves, the same weights and outlier decisions as the full fold); their disagreement n = (A - B) / 2
+ * estimates the error of the full correction, including the region-dependent part (parallax, lens, rolling shutter)
+ * a random split would hide. Per band (edges relBands) the correction is scaled by the local Wiener gain
+ * g = clamp(1 - relK |n_b|^2 / |c_b|^2, 0, 1) (powers: running means over max(relWinS, 4 cycles)), on every knot.
+ * Where the gyro error is large and common to the whole picture (DJI O3) g ~ 1; where the gyro is already good and
+ * the correction is mostly the image's own error (1 kHz-attitude cameras), g -> 0 and the pass falls back to the gyro.
+ * Modifies `total` in place; returns the mean gain per band, or null when the halves are missing.
+ */
+export function reliabilityGains(meas0: Float64Array, total: Float64Array[], foldKnot: (src: Float64Array, j: number, first: boolean) => Float64Array,
+                                 F: number, fs: number, p: FoldParams): number[] | null {
+  const centre = N_KNOTS >> 1;
+  const half = (which: number) => {
+    const m = Float64Array.from(meas0);
+    let n = 0;
+    for (let k = 0; k < F; k++) {
+      const o = k * MEAS_STRIDE, h = o + HALF_OFFSET;
+      for (let c = 0; c < 3; c++) {
+        m[dIdx(k, centre) + c] = meas0[h + 3 * which + c];
+        m[sIdx(k, centre) + c] = meas0[h + 6 + 3 * which + c];
+      }
+      if (Number.isFinite(meas0[h + 3 * which])) n++;
+    }
+    return n > 16 ? foldKnot(m, centre, false) : null;
+  };
+  const A = half(0), B = half(1);
+  if (!A || !B) return null;
+  const nyq = 0.5 * fs;
+  const edges = p.relBands.filter(e => e < 0.9 * nyq);
+  const pad = Math.min(F - 1, Math.floor(3 * fs));
+  const lows = (x: Float64Array) => edges.map(e => filtfilt3(butterSos(4, e, fs, 'lowpass'), x, pad));
+  const bands = (x: Float64Array) => {
+    const L = lows(x), out: Float64Array[] = [];
+    for (let b = 0; b <= edges.length; b++) {
+      const hi = b < edges.length ? L[b] : x, lo = b > 0 ? L[b - 1] : null;
+      out.push(lo ? Float64Array.from(hi, (v, i) => v - lo[i]) : Float64Array.from(hi));
+    }
+    return out;
+  };
+  const noise = Float64Array.from(A, (v, i) => 0.5 * (v - B[i]));
+  const cb = bands(total[centre]), nb = bands(noise);
+  const gains: Float64Array[] = [];
+  const mean: number[] = [];
+  for (let b = 0; b <= edges.length; b++) {
+    const fLo = b > 0 ? edges[b - 1] : 1;
+    const win = Math.max(p.relWinS, 4 / fLo) * fs;
+    const pc = new Float64Array(F), pn = new Float64Array(F);
+    for (let i = 0; i < F; i++) {
+      pc[i] = cb[b][3 * i] ** 2 + cb[b][3 * i + 1] ** 2 + cb[b][3 * i + 2] ** 2;
+      pn[i] = nb[b][3 * i] ** 2 + nb[b][3 * i + 1] ** 2 + nb[b][3 * i + 2] ** 2;
+    }
+    const sc = runningMean(pc, win), sn = runningMean(pn, win);
+    const g = Float64Array.from(sc, (v, i) => (v > 1e-30 ? Math.min(1, Math.max(0, 1 - p.relK * sn[i] / v)) : 0));
+    gains.push(g);
+    let s = 0, c = 0;
+    for (let i = 0; i < F; i++) if (sc[i] > 1e-30 && meas0[i * MEAS_STRIDE + 2] > 0) { s += g[i]; c++; }
+    mean.push(c ? s / c : 0);
+  }
+  // overall trust: the mean gain of the bands from 4 Hz up over relGateS (the low bands carry most of the power but
+  // also the parallax, so they do not vote); below relGateLo the image is mostly measuring its own error and the
+  // whole correction fades out there (above relGateHi it is kept)
+  if (p.relGateHi > p.relGateLo) {
+    const num = new Float64Array(F), den = new Float64Array(F);
+    for (let b = 0; b <= edges.length; b++) {
+      if ((b > 0 ? edges[b - 1] : 0) < 4) continue;
+      for (let i = 0; i < F; i++) { num[i] += gains[b][i]; den[i] += 1; }
+    }
+    const sn = runningMean(num, p.relGateS * fs), sd = runningMean(den, p.relGateS * fs);
+    const gate = Float64Array.from(sn, (v, i) => (sd[i] > 1e-30 ? smoothstep((v / sd[i] - p.relGateLo) / (p.relGateHi - p.relGateLo)) : 0));
+    let gs = 0, gn = 0;
+    for (let i = 0; i < F; i++) if (meas0[i * MEAS_STRIDE + 2] > 0) { gs += gate[i]; gn++; }
+    mean.push(gn ? gs / gn : 0);
+    // the per-band gains applied (relBandK, as a fraction of the computed suppression); the gate always applies
+    for (const g of gains) for (let i = 0; i < F; i++) g[i] = gate[i] * (1 - p.relBandK * (1 - g[i]));
+  } else for (const g of gains) for (let i = 0; i < F; i++) g[i] = 1 - p.relBandK * (1 - g[i]);
+  for (let j = 0; j < N_KNOTS; j++) {
+    const bj = bands(total[j]);
+    const t = new Float64Array(3 * F);
+    for (let b = 0; b < bj.length; b++) for (let i = 0; i < 3 * F; i++) t[i] += gains[b][Math.floor(i / 3)] * bj[b][i];
+    total[j].set(t);
+  }
+  return mean;
+}
+
 /** RMS (px) of the > 2 Hz part of the integrated centre-knot error path (closedloop.hf_path_px, trusted pairs only). */
 function hfPathPx(rel: Float64Array, w: Float64Array, fs: number, axPx: number): number {
   const P = w.length, F = P + 1;
@@ -577,7 +682,7 @@ export function foldVision(meas0: Float64Array, ctx: FoldContext, p: FoldParams 
   for (const [a] of ctx.segments ?? []) if (a > 0 && a < F) wpair[a - 1] = 0;
   const gvec = ctx.frameQ ? gyroEvents(ctx.frameQ, ax) : null;
   // the correction so far, per knot (F x 3 each); applied in measurement space for folds 2+
-  const total = Array.from({ length: N_KNOTS }, () => new Float64Array(3 * F));
+  const total: Float64Array[] = Array.from({ length: N_KNOTS }, () => new Float64Array(3 * F));
   const diag: FoldDiagnostics = { frames: F, deltaFrac: 0, trustedFrac: 0, hfBeforePx: NaN, hfAfterPx: NaN, corrRmsPx: 0,
     corrMaxDeg: 0, outliers: 0, stepsLimited: 0, jumpsFixed: 0, gyroRefuted: 0, folds: 0 };
   let nd = 0, nt = 0, nm = 0;
@@ -591,25 +696,29 @@ export function foldVision(meas0: Float64Array, ctx: FoldContext, p: FoldParams 
   if (nt < 16) return { corr: { t: new Float64Array(0), v: new Float64Array(0) }, diag };
   const centre = N_KNOTS >> 1;
   const masks: Array<Uint8Array | undefined> = new Array(N_KNOTS);
-  for (let fold = 0; fold < Math.max(1, p.folds); fold++) {
-    // remaining measurement = measured - what the correction so far explains (linear model)
-    const m = Float64Array.from(meas0);
-    for (let j = 0; j < N_KNOTS; j++) {
-      const T = total[j];
+  // LINEAR folds of one knot series: fold i+1 folds what is left of the measurement after the correction so far
+  const foldKnot = (src: Float64Array, j: number, first: boolean): Float64Array => {
+    const T = new Float64Array(3 * F);
+    for (let fold = 0; fold < Math.max(1, p.folds); fold++) {
+      const m = Float64Array.from(src);
       for (let k = 0; k < F; k++) for (let c = 0; c < 3; c++) {
         if (k + 1 < F) m[sIdx(k, j) + c] -= T[3 * (k + 1) + c] - T[3 * k + c];
         if (k >= 1 && k + 1 < F) m[dIdx(k, j) + c] -= T[3 * (k + 1) + c] - 2 * T[3 * k + c] + T[3 * (k - 1) + c];
       }
-    }
-    for (let j = 0; j < N_KNOTS; j++) {
       const rel = deltaDense(m, F, j, fs, wpair, deltaOk, measured, p.xoverHz);
-      if (j === centre && fold === 0) diag.hfBeforePx = hfPathPx(rel, wpair, fs, ax);
+      if (first && j === centre && fold === 0) diag.hfBeforePx = hfPathPx(rel, wpair, fs, ax);
       const r = foldSeries(rel, wpair, fs, p, ax, gvec, p.refitOutliers ? undefined : masks[j]);
-      if (fold === 0) masks[j] = r.out;
-      for (let i = 0; i < 3 * F; i++) total[j][i] += r.c[i];
-      if (j === centre) { diag.outliers += r.outliers; diag.stepsLimited += r.limited; diag.jumpsFixed += r.jumps; diag.gyroRefuted += r.refuted; }
+      if (first && fold === 0) masks[j] = r.out;
+      for (let i = 0; i < 3 * F; i++) T[i] += r.c[i];
+      if (first && j === centre) { diag.outliers += r.outliers; diag.stepsLimited += r.limited; diag.jumpsFixed += r.jumps; diag.gyroRefuted += r.refuted; }
     }
-    diag.folds = fold + 1;
+    return T;
+  };
+  for (let j = 0; j < N_KNOTS; j++) total[j] = foldKnot(meas0, j, true);
+  diag.folds = Math.max(1, p.folds);
+  if (p.relK > 0) {
+    const g = reliabilityGains(meas0, total, foldKnot, F, fs, p);
+    if (g) diag.relGain = g;
   }
   // (never across a shot boundary)
   const starts = new Set((ctx.segments ?? []).map(([a]) => a));

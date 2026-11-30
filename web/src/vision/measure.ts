@@ -16,7 +16,8 @@
  * so b = tracked - predicted (px) = J_lens(p) [p]x e. Forward (k->k+1) plus backward (k->k-1) gives
  * e_f + e_b ~ R_k^T (d_{k+1} - 2 d_k + d_{k-1}) without the parallax; the single forward pair gives d_{k+1} - d_k.
  * Both are fitted row-quadratic (theta(yn) = a + b yn + c (yn^2 - 1/12), yn = (y - cy) / H of the middle-frame row),
- * IRLS-Cauchy (scale 1 -> 0.2 px at 960 px), ridge on b and c, and returned in the WORLD frame at the knots
+ * IRLS-Cauchy (scale 1 -> 0.2 px at 960 px), ridge on b and c (web v9: 0.005; the desktop's 0.05 shrank the row slope
+ * ~40 % and pushed the yaw skew into roll: 8-30 Hz roll -35 % in the offline judge proxy), and returned in the WORLD frame at the knots
  * (rotated by the camera row of the knot), so the fold (vision/fold.ts) integrates them without frame transport.
  *
  * Geometry conventions: types.ts / lens.ts (camera x right, y down, z forward; pixel centres at integers).
@@ -29,8 +30,12 @@ import { quatToMatInto } from '../so3';
 export const KNOTS_YN = [-0.35, 0.0, 0.35] as const;
 export const N_KNOTS = KNOTS_YN.length;
 
-/** Per middle frame: [nDelta, supDelta, nSingle, supSingle, delta world knots (3x3), single world knots (3x3)]. */
-export const MEAS_STRIDE = 4 + 9 + 9;
+/** Per middle frame: [nDelta, supDelta, nSingle, supSingle, delta world knots (3x3), single world knots (3x3),
+ *  split halves (centre knot, world): delta A, delta B, single A, single B (4x3)]. The halves are the two diagonal
+ *  quadrant pairs of the image (top-left + bottom-right vs top-right + bottom-left): their disagreement is the
+ *  measurement's own error, including the region-dependent part (parallax, lens) a random split would not show. */
+export const MEAS_STRIDE = 4 + 9 + 9 + 12;
+export const HALF_OFFSET = 22;
 
 export interface MeasureParams {
   /** Cauchy scale schedule (px at the analysis width): start, factor per iteration, floor */
@@ -40,6 +45,12 @@ export interface MeasureParams {
   iters: number;
   /** ridge on the row-slope / curvature terms relative to the constant terms (residual.delta_ridge) */
   ridge: number;
+  /** ridge on the curvature terms alone (default: ridge) */
+  ridgeC?: number;
+  /** IRLS iterations of the split-half fits (they start at the scale the full fit reaches after iters - halfIters) */
+  halfIters?: number;
+  /** fit the split halves too (default true; the fold's reliability weighting needs them) */
+  halves?: boolean;
   /** a point is "supported" by the delta fit within this residual (px at the analysis width) */
   supportPx: number;
   /** ... by the single-pair fit within this residual */
@@ -49,7 +60,7 @@ export interface MeasureParams {
 
 export function defaultMeasureParams(width = 960): MeasureParams {
   const s = width / 960;
-  return { cauchy0: 1.0 * s, cauchyFactor: 0.7, cauchyMin: 0.2 * s, iters: 8, ridge: 0.05, supportPx: 0.3 * s,
+  return { cauchy0: 1.0 * s, cauchyFactor: 0.7, cauchyMin: 0.2 * s, iters: 8, ridge: 0.005, supportPx: 0.3 * s,
     supportSinglePx: 1.0 * s, minPoints: 100 };
 }
 
@@ -197,22 +208,23 @@ export interface FramePoints {
 }
 
 /**
- * Robust row-quadratic fit of theta (9 = 3 basis x 3 axes) to rows A (m x 9) and targets b, point-wise Cauchy weights
- * on the 2-D residual. Rows come in pairs (x then y of a point). Returns [theta (9), support fraction] or null.
+ * Robust row-quadratic fit of theta (NP = 9: 3 basis x 3 axes) to rows A (m x NP) and
+ * targets b, point-wise Cauchy weights on the 2-D residual. Rows come in pairs (x then y of a point). Returns the
+ * support fraction (theta in th[0..NP-1]) or null.
  */
 function robustFit(A: Float64Array, b: Float64Array, m: number, p: MeasureParams, supPx: number,
                    th: Float64Array): number | null {
-  const np = m >> 1;
+  const np = m >> 1, NP = 9, R2 = 2 * NP;
   th.fill(0);
   let c = p.cauchy0;
-  const N = new Float64Array(81), rhs = new Float64Array(9), reg = new Float64Array(9);
+  const N = new Float64Array(NP * NP), rhs = new Float64Array(NP), reg = new Float64Array(NP);
   const w = new Float64Array(np);
   for (let it = 0; it < p.iters; it++) {
     for (let i = 0; i < np; i++) {
       let r0 = b[2 * i], r1 = b[2 * i + 1];
       if (it > 0) {
-        const a0 = 18 * i, a1 = a0 + 9;
-        for (let q = 0; q < 9; q++) { r0 -= A[a0 + q] * th[q]; r1 -= A[a1 + q] * th[q]; }
+        const a0 = R2 * i, a1 = a0 + NP;
+        for (let q = 0; q < NP; q++) { r0 -= A[a0 + q] * th[q]; r1 -= A[a1 + q] * th[q]; }
       }
       const rr = (r0 * r0 + r1 * r1) / (c * c);
       w[i] = 1 / (1 + rr);
@@ -221,30 +233,31 @@ function robustFit(A: Float64Array, b: Float64Array, m: number, p: MeasureParams
     for (let i = 0; i < np; i++) {
       const wi = w[i];
       for (let h = 0; h < 2; h++) {
-        const a = 18 * i + 9 * h, bb = b[2 * i + h];
-        for (let q = 0; q < 9; q++) {
+        const a = R2 * i + NP * h, bb = b[2 * i + h];
+        for (let q = 0; q < NP; q++) {
           const v = wi * A[a + q];
+          if (v === 0) continue;
           rhs[q] += v * bb;
-          for (let s = q; s < 9; s++) N[9 * q + s] += v * A[a + s];
+          for (let s = q; s < NP; s++) N[NP * q + s] += v * A[a + s];
         }
       }
     }
-    for (let q = 0; q < 9; q++) for (let s = 0; s < q; s++) N[9 * q + s] = N[9 * s + q];
+    for (let q = 0; q < NP; q++) for (let s = 0; s < q; s++) N[NP * q + s] = N[NP * s + q];
     if (it === 0) {
       // basis-major layout: th[3*basis + axis]; constant terms = indices 0..2
-      const d0 = (N[0] + N[10] + N[20]) / 3;
-      for (let q = 3; q < 9; q++) reg[q] = p.ridge * d0;
+      const d0 = (N[0] + N[NP + 1] + N[2 * NP + 2]) / 3;
+      for (let q = 3; q < 9; q++) reg[q] = (q >= 6 ? p.ridgeC ?? p.ridge : p.ridge) * d0;
     }
-    let tr = 0; for (let q = 0; q < 9; q++) tr += N[10 * q];
-    for (let q = 0; q < 9; q++) N[10 * q] += reg[q] + 1e-12 * tr;
-    if (!solveSpd(N, rhs, 9, th)) return null;
+    let tr = 0; for (let q = 0; q < NP; q++) tr += N[(NP + 1) * q];
+    for (let q = 0; q < NP; q++) N[(NP + 1) * q] += reg[q] + 1e-12 * tr;
+    if (!solveSpd(N, rhs, NP, th)) return null;
     c = Math.max(p.cauchyMin, p.cauchyFactor * c);
   }
   let sup = 0;
   for (let i = 0; i < np; i++) {
     let r0 = b[2 * i], r1 = b[2 * i + 1];
-    const a0 = 18 * i, a1 = a0 + 9;
-    for (let q = 0; q < 9; q++) { r0 -= A[a0 + q] * th[q]; r1 -= A[a1 + q] * th[q]; }
+    const a0 = R2 * i, a1 = a0 + NP;
+    for (let q = 0; q < NP; q++) { r0 -= A[a0 + q] * th[q]; r1 -= A[a1 + q] * th[q]; }
     if (r0 * r0 + r1 * r1 < supPx * supPx) sup++;
   }
   return sup / Math.max(np, 1);
@@ -286,8 +299,10 @@ export function measureFrame(pred: RowPredictor, k: number, pts: FramePoints, ou
                              p: MeasureParams = defaultMeasureParams(pred.lensA.width), radiusLim = reliableRadius(pred.lensA)): void {
   const L = pred.lensA, H = pred.rows.srcH, cyS = (H - 1) / 2;
   const n = pts.n;
-  const Ad = new Float64Array(18 * n), bd = new Float64Array(2 * n);
+  const NP = 9, R2 = 2 * NP;
+  const Ad = new Float64Array(R2 * n), bd = new Float64Array(2 * n);
   const As = new Float64Array(18 * n), bs = new Float64Array(2 * n);
+  const hd = new Uint8Array(n), hs = new Uint8Array(n);
   const P = new Float64Array(5), Q = new Float64Array(5), Gf = new Float64Array(6), Gb = new Float64Array(6);
   let md = 0, ms = 0;
   for (let i = 0; i < n; i++) {
@@ -306,22 +321,25 @@ export function measureFrame(pred: RowPredictor, k: number, pts: FramePoints, ou
         As[a + ax] = Gf[ax] * b0; As[a + 3 + ax] = Gf[ax] * b1; As[a + 6 + ax] = Gf[ax] * b2;
         As[a + 9 + ax] = Gf[3 + ax] * b0; As[a + 12 + ax] = Gf[3 + ax] * b1; As[a + 15 + ax] = Gf[3 + ax] * b2;
       }
-      bs[2 * ms] = rfx; bs[2 * ms + 1] = rfy; ms++;
+      bs[2 * ms] = rfx; bs[2 * ms + 1] = rfy;
+      hs[ms] = (x - L.cx) * (y - L.cy) >= 0 ? 0 : 1; ms++;
     }
     const okB = Number.isFinite(pts.xb[i]) && Number.isFinite(pts.yb[i]) && pred.predict(k, k - 1, x, y, Q, 0, Gb, 0);
     if (!okB) continue;
     const rbx = pts.xb[i] - Q[0], rby = pts.yb[i] - Q[1];
-    const a = 18 * md;
+    const a = R2 * md;
     for (let ax = 0; ax < 3; ax++) {
       const g0 = 0.5 * (Gf[ax] + Gb[ax]), g1 = 0.5 * (Gf[3 + ax] + Gb[3 + ax]);
       Ad[a + ax] = g0 * b0; Ad[a + 3 + ax] = g0 * b1; Ad[a + 6 + ax] = g0 * b2;
-      Ad[a + 9 + ax] = g1 * b0; Ad[a + 12 + ax] = g1 * b1; Ad[a + 15 + ax] = g1 * b2;
+      Ad[a + NP + ax] = g1 * b0; Ad[a + NP + 3 + ax] = g1 * b1; Ad[a + NP + 6 + ax] = g1 * b2;
     }
-    bd[2 * md] = rfx + rbx; bd[2 * md + 1] = rfy + rby; md++;
+    bd[2 * md] = rfx + rbx; bd[2 * md + 1] = rfy + rby;
+    hd[md] = (x - L.cx) * (y - L.cy) >= 0 ? 0 : 1;
+    md++;
   }
   out.fill(NaN, o, o + MEAS_STRIDE);
   out[o] = md; out[o + 2] = ms; out[o + 1] = 0; out[o + 3] = 0;
-  const th = new Float64Array(9), R = new Float64Array(9);
+  const th = new Float64Array(NP), R = new Float64Array(9);
   const knots = (tgtK: number, base: number) => {
     for (let j = 0; j < N_KNOTS; j++) {
       const yk = KNOTS_YN[j];
@@ -334,6 +352,8 @@ export function measureFrame(pred: RowPredictor, k: number, pts: FramePoints, ou
       out[base + 3 * j + 2] = R[6] * ex + R[7] * ey + R[8] * ez;
     }
   };
+  const halves = p.halves !== false;
+  const hi = p.halfIters ?? p.iters, halfP: MeasureParams = { ...p, iters: hi, cauchy0: p.cauchy0 * Math.pow(p.cauchyFactor, p.iters - hi) };
   if (md >= p.minPoints) {
     const sup = robustFit(Ad, bd, 2 * md, p, p.supportPx, th);
     if (sup !== null) { out[o + 1] = sup; knots(k, o + 4); }
@@ -341,5 +361,31 @@ export function measureFrame(pred: RowPredictor, k: number, pts: FramePoints, ou
   if (ms >= p.minPoints) {
     const sup = robustFit(As, bs, 2 * ms, p, p.supportSinglePx, th);
     if (sup !== null) { out[o + 3] = sup; knots(k + 1, o + 13); }
+  }
+  // the split halves (centre knot only)
+  const half = (A: Float64Array, b: Float64Array, m: number, h: Uint8Array, which: number, np: number, tgtK: number, base: number, supPx: number) => {
+    if (m < p.minPoints) return;
+    let c = 0;
+    for (let i = 0; i < m; i++) if (h[i] === which) c++;
+    if (c < p.minPoints / 2) return;
+    const R2h = 2 * np, Ah = new Float64Array(R2h * c), bh = new Float64Array(2 * c);
+    let j = 0;
+    for (let i = 0; i < m; i++) {
+      if (h[i] !== which) continue;
+      Ah.set(A.subarray(R2h * i, R2h * (i + 1)), R2h * j); bh[2 * j] = b[2 * i]; bh[2 * j + 1] = b[2 * i + 1]; j++;
+    }
+    // an independent robust fit (its own outlier decisions: shared weights hide the region-dependent error), shorter
+    if (robustFit(Ah, bh, 2 * c, halfP, supPx, th) === null) return;
+    const ex = th[0] - th[6] / 12, ey = th[1] - th[7] / 12, ez = th[2] - th[8] / 12;
+    pred.rows.rowAt(tgtK, cyS, R, 0);
+    out[base] = R[0] * ex + R[1] * ey + R[2] * ez;
+    out[base + 1] = R[3] * ex + R[4] * ey + R[5] * ez;
+    out[base + 2] = R[6] * ex + R[7] * ey + R[8] * ez;
+  };
+  if (halves) {
+    half(Ad, bd, md, hd, 0, NP, k, o + HALF_OFFSET, p.supportPx);
+    half(Ad, bd, md, hd, 1, NP, k, o + HALF_OFFSET + 3, p.supportPx);
+    half(As, bs, ms, hs, 0, 9, k + 1, o + HALF_OFFSET + 6, p.supportSinglePx);
+    half(As, bs, ms, hs, 1, 9, k + 1, o + HALF_OFFSET + 9, p.supportSinglePx);
   }
 }

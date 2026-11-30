@@ -30,13 +30,14 @@ function staticServer(docsRoot) {
   return new Promise(r => srv.listen(0, '127.0.0.1', () => r({ base: `http://127.0.0.1:${srv.address().port}/stillpoint/app/`, close: () => new Promise(k => srv.close(k)) })));
 }
 
-export async function serve(target = 'docs', { buildDir } = {}) {
+export async function serve(target = 'docs', { buildDir, reuseBuild = false } = {}) {
   if (/^https?:\/\//.test(target)) return { base: target.replace(/\/?$/, '/'), close: async () => {} , target };
   if (target === 'docs') return { ...(await staticServer(resolve(WEB, '../docs'))), target };
   const vite = await import('vite');
   if (target === 'build') {
     const outDir = join(buildDir, 'stillpoint/app');
-    await vite.build({ root: WEB, configFile: join(WEB, 'vite.config.ts'), base: '/stillpoint/app/', mode: 'pages', logLevel: 'error', build: { outDir, emptyOutDir: true } });
+    // reuseBuild: a snapshot built by an earlier call (a sweep of judge runs must not pick up later edits of src/)
+    if (!(reuseBuild && existsSync(join(outDir, 'index.html')))) await vite.build({ root: WEB, configFile: join(WEB, 'vite.config.ts'), base: '/stillpoint/app/', mode: 'pages', logLevel: 'error', build: { outDir, emptyOutDir: true } });
     return { ...(await staticServer(join(buildDir, 'stillpoint'))), target };
   }
   if (target === 'dev') {

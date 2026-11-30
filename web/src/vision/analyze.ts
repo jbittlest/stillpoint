@@ -40,6 +40,8 @@ export interface VisionRunOptions {
   onProgress?: (done: number, total: number, fps: number) => void;
   width?: number;
   fbPx?: number;
+  /** research hook: the tracked points of every measured middle frame (analysis px) */
+  onPoints?: (k: number, pts: FramePoints) => void;
 }
 
 /** Run the pass; returns per-record measurements (plan.framePts.length x MEAS_STRIDE, NaN where not measured). */
@@ -134,6 +136,7 @@ export async function runVisionPass(o: VisionRunOptions): Promise<{ meas: Float6
           if (Number.isFinite(P.xf[i]) && Number.isFinite(P.xb[i])) nt++;
         }
         nTracked += nt;
+        o.onPoints?.(m, P);
         measureFrame(pred, m, P, meas, m * MEAS_STRIDE, mp, rlim);
         if (meas[m * MEAS_STRIDE + 2] > 0) measured++;
       }

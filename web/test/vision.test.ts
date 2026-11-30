@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import type { Lens, Telemetry } from '../src/types';
 import { project, unproject } from '../src/lens';
 import { qexpInto, qmulInto, quatToMatInto } from '../src/so3';
-import { defaultMeasureParams, MatrixRows, MEAS_STRIDE, measureFrame, N_KNOTS, RowPredictor, solveSpd, type FramePoints } from '../src/vision/measure';
+import { defaultMeasureParams, HALF_OFFSET, MatrixRows, MEAS_STRIDE, measureFrame, N_KNOTS, RowPredictor, solveSpd, type FramePoints } from '../src/vision/measure';
 import { applyCorrection, defaultFoldParams, foldVision, frameOrientations, repairSpikes, stepsAt, weightedIntegrate } from '../src/vision/fold';
 import { Banded, butterSos, sosfiltfilt, Spline3 } from '../src/vision/dsp';
 
@@ -202,6 +202,38 @@ describe('vision measure + fold (synthetic)', () => {
     const two = run({}), one = run({ folds: 1 });
     expect(two).toBeLessThan(0.45 * before);
     expect(two).toBeLessThan(one);
+  });
+
+  it('reliability weighting keeps a correction both image halves agree on', () => {
+    const before = errPx(imuQ);
+    const { diag } = foldVision(meas, { frameT: ft, readoutS: RO, srcH: H, f1920: 900, frameQ: frameOrientations(tel, ft) },
+      { ...defaultFoldParams(), relK: 2 });
+    expect(diag.relGain!.length).toBe(6);   // 5 bands + the overall trust gate
+    for (const g of diag.relGain!.slice(1)) expect(g).toBeGreaterThan(0.8);
+    expect(run({ relK: 2 })).toBeLessThan(0.5 * before);
+  });
+
+  it('reliability weighting drops what the two halves disagree on (the image measuring its own error)', () => {
+    // halves = full measurement +- a large independent error: the full correction is no better than that
+    const m2 = Float64Array.from(meas);
+    let sd = 1;
+    const rn = () => ((sd = (sd * 1103515245 + 12345) >>> 0) / 4294967296 - 0.5);
+    for (let k = 1; k + 1 < F; k++) {
+      const o = k * MEAS_STRIDE;
+      for (let q = 0; q < 3; q++) {
+        const e = 3e-3 * rn(), es = 3e-3 * rn();
+        for (let j = 0; j < 3; j++) m2[o + 4 + 3 * j + q] += e;
+        m2[o + HALF_OFFSET + q] = m2[o + 4 + 3 + q] + 2 * e;
+        m2[o + HALF_OFFSET + 3 + q] = m2[o + 4 + 3 + q] - 2 * e;
+        m2[o + HALF_OFFSET + 6 + q] = m2[o + 13 + 3 + q] + es;
+        m2[o + HALF_OFFSET + 9 + q] = m2[o + 13 + 3 + q] - es;
+      }
+    }
+    const ctx = { frameT: ft, readoutS: RO, srcH: H, f1920: 900, frameQ: frameOrientations(tel, ft) };
+    const off = foldVision(m2, ctx, { ...defaultFoldParams(), relK: 0 });
+    const on = foldVision(m2, ctx, { ...defaultFoldParams(), relK: 4 });
+    expect(Math.max(...on.diag.relGain!.slice(2, 5))).toBeLessThan(0.3);
+    expect(on.diag.corrRmsPx).toBeLessThan(0.7 * off.diag.corrRmsPx);
   });
 
 });

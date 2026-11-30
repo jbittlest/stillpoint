@@ -11,6 +11,7 @@ import { buildPlan } from '../src/plan';
 import { DecoderSession, FrameIndex, classifySyncSamples, decodeLimits, isApplePlatform, supportedVariants } from '../src/io/decode';
 import { planIndexer } from '../src/io/pipeline';
 import { runVisionPass } from '../src/vision/analyze';
+import { PlanRows } from '../src/vision/measure';
 import { defaultFoldParams, foldVision, frameOrientations } from '../src/vision/fold';
 import type { HarnessCtx } from './gpu.scaled';
 
@@ -114,9 +115,13 @@ async function rangeBlob(url: string): Promise<Blob> {
   return mk(0, size) as Blob;
 }
 
-async function realClip(ctx: HarnessCtx, clip: string) {
+async function realClip(ctx: HarnessCtx, clipArg: string) {
   const opt = (k: string, d: number) => { const a = [...ctx.flags].find(f => f.startsWith(k + '=')); return a ? +a.split('=')[1] : d; };
-  const nMax = opt('frames', 0), start = opt('start', 0);
+  // clip[@start:frames]: a presentation range per clip (else +start= / +frames=)
+  const [clip, rng] = clipArg.split('@');
+  let nMax = opt('frames', 0), start = opt('start', 0);
+  if (rng) [start, nMax] = rng.split(':').map(Number);
+  const tag = rng ? `${clip}_${start}` : clip;
   const blob = await rangeBlob(`/__clips/${encodeURIComponent(clip)}`);
   const info = await openMp4(blob);
   const tel = await loadTelemetry(blob, info);
@@ -132,20 +137,37 @@ async function realClip(ctx: HarnessCtx, clip: string) {
   const p0 = Math.min(start, idx.n - 1), p1 = nMax > 0 ? Math.min(idx.n - 1, p0 + nMax - 1) : idx.n - 1;
   const stream = sess.frames(p0, p1, { purpose: 'export', gaps: 'skip', ...sess.opts.limits.export });
   const pi = planIndexer(plan);
-  const run = await runVisionPass({ device, plan, frames: stream, recordOf: p => pi(idx.pts[p]), total: p1 - p0 + 1,
+  // +points: dump every measured frame's tracks (research: offline fits) and the plan's camera rows over the range
+  const ptsDump: number[] = [];
+  const onPoints = ctx.flags.has('points') ? (k: number, P: import('../src/vision/measure').FramePoints) => {
+    ptsDump.push(k, P.n);
+    for (let i = 0; i < P.n; i++) ptsDump.push(P.x[i], P.y[i], P.xf[i], P.yf[i], P.xb[i], P.yb[i]);
+  } : undefined;
+  const run = await runVisionPass({ device, plan, frames: stream, recordOf: p => pi(idx.pts[p]), total: p1 - p0 + 1, onPoints,
     onProgress: (d, t, fps) => { if (d % 600 < 20) ctx.log(clip, `${d}/${t} ${fps.toFixed(1)} fps`); } });
   const fps = 1 / idx.frameDur;
   const f1920 = plan.fx0 * 1920 / plan.outW;
   const t0 = performance.now();
-  await ctx.post(`vision_${clip}_meas.f64`, run.meas);
-  await ctx.post(`vision_${clip}_frameT.f64`, tel.frameT);
-  await ctx.post(`vision_${clip}_frameQ.f64`, frameOrientations(tel, tel.frameT));
-  await ctx.post(`vision_${clip}_info.json`, JSON.stringify({ readoutS: tel.readoutS, H: tel.height, W: tel.width, f1920: plan.fx0 * 1920 / plan.outW, p0, p1, fps: 1 / idx.frameDur }));
+  await ctx.post(`vision_${tag}_meas.f64`, run.meas);
+  await ctx.post(`vision_${tag}_frameT.f64`, tel.frameT);
+  await ctx.post(`vision_${tag}_frameQ.f64`, frameOrientations(tel, tel.frameT));
+  const k0 = pi(idx.pts[p0]), k1 = pi(idx.pts[p1]);
+  await ctx.post(`vision_${tag}_info.json`, JSON.stringify({ readoutS: tel.readoutS, H: tel.height, W: tel.width, f1920: plan.fx0 * 1920 / plan.outW, p0, p1, k0, k1,
+    fps: 1 / idx.frameDur, camera: tel.camera, lens: tel.lens, nRows: plan.nRows, analysisW: run.stats.analysisW, analysisH: run.stats.analysisH, segments: tel.segments }));
+  if (onPoints) {
+    await ctx.post(`vision_${tag}_points.f32`, Float32Array.from(ptsDump));
+    const rows = new PlanRows(plan), n = plan.nRows, R = new Float32Array((k1 - k0 + 1) * n * 9), tmp = new Float64Array(9);
+    for (let k = k0; k <= k1; k++) for (let j = 0; j < n; j++) {
+      rows.rowAt(k, j * (tel.height - 1) / (n - 1), tmp, 0);
+      R.set(tmp, ((k - k0) * n + j) * 9);
+    }
+    await ctx.post(`vision_${tag}_rows.f32`, R);
+  }
   const { corr, diag } = foldVision(run.meas, { frameT: tel.frameT, readoutS: tel.readoutS, srcH: tel.height, f1920, segments: tel.segments,
     frameQ: frameOrientations(tel, tel.frameT) }, defaultFoldParams());
   const foldMs = performance.now() - t0;
-  await ctx.post(`vision_${clip}_corr_t.f64`, corr.t);
-  await ctx.post(`vision_${clip}_corr_v.f64`, corr.v);
+  await ctx.post(`vision_${tag}_corr_t.f64`, corr.t);
+  await ctx.post(`vision_${tag}_corr_v.f64`, corr.v);
   device.destroy();
   const srcPix = tel.width * tel.height;
   return { camera: tel.camera, size: [tel.width, tel.height], clipFps: fps, decoder: sess.variant.id, ...run.stats, foldMs, diag,

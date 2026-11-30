@@ -6,6 +6,7 @@
 //
 //   node test/vision.judge.mjs --clip PATH --window START:DUR [--outfx PX] [--margin S] [--target dev|build|docs]
 //                              [--out DIR] [--only vision|gyro] [--full]   (--full: the pass over the whole clip)
+//                              [--build-dir DIR]   (--target build: build once into DIR, later runs reuse that snapshot)
 import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { homedir } from 'node:os';
@@ -24,6 +25,7 @@ const ONLY = opt('only', '');
 const FULL = !!opt('full', false);
 const QUERY = opt('query', '');   // extra page query, e.g. sp_vision_fold={"bandStrength":0.5}
 const LABEL = opt('label', 'vision');
+const BUILD_DIR = opt('build-dir', '');   // --target build: build once into this dir and reuse it (a sweep snapshot)
 if (!CLIP || !existsSync(CLIP)) { console.error('--clip PATH (a fully local file) required'); process.exit(2); }
 
 const dlDir = join(OUT, 'downloads');
@@ -33,7 +35,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const [s0, dur] = WINDOW.split(':').map(Number);
 const tag = `${basename(CLIP).replace(/\.\w+$/, '')}_${s0}-${s0 + dur}`;
 
-const srv = await serve(TARGET, { buildDir: join(OUT, 'build') });
+const srv = await serve(TARGET, { buildDir: BUILD_DIR || join(OUT, 'build'), reuseBuild: !!BUILD_DIR });
 log('serving', srv.base);
 const browser = await launch();
 const result = { clip: CLIP, window: WINDOW, outFx: OUTFX, runs: {} };

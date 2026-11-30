@@ -14,7 +14,7 @@ import { normalizeFps, SAME_RATE_TOL } from '../retime';
 import { CUSTOM_FPS, CUSTOM_W, doneAudioNote, evenClamp, exportTiming, fpsClamp, readNumberField, slowmoLabel, type TimingState } from './exportopts';
 import { detectCaps, verdict, type Caps } from './caps';
 import { aspectLabel, fmtBytes, fmtDuration, fmtEta, fmtFps, fmtRate, fmtShutter, fmtTime } from './format';
-import { fillDefaultFor, gyroHealthNotes, timingFact } from './health';
+import { fillDefaultFor, gyroHealthNotes, timingFact, visionDefaultFor } from './health';
 import type { TimecalResult } from '../timecal';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -93,6 +93,21 @@ interface ClipState {
   /** timing self-calibration: requested / its result */
   timecalAsked?: boolean;
   timecal?: TimecalResult;
+  /** vision second pass ("Max smoothness"): idle -> running (engine measures) -> folding (analysis) -> done | failed */
+  vision: VisionState;
+}
+
+interface VisionState {
+  state: 'idle' | 'running' | 'folding' | 'done' | 'failed';
+  id: number;
+  done?: number;
+  total?: number;
+  fps?: number;
+  message?: string;
+  stats?: import('../vision/analyze').VisionRunStats;
+  diag?: import('../vision/fold').FoldDiagnostics;
+  /** analysis wall time (s): engine pass + fold */
+  seconds?: number;
 }
 
 /** test / debugging hook */
@@ -125,6 +140,8 @@ export interface DebugHook {
   fileUnavailable?: boolean;
   /** times the same file was picked again and the session carried on with it */
   refiled?: number;
+  /** vision second pass state of the open clip */
+  vision?: VisionState;
 }
 
 export class App {
@@ -144,6 +161,9 @@ export class App {
   private params: StabParams = { smoothness: 1, footprint: 0.6, horizonLock: false, fill: false };
   /** the user set the full-frame fill switch (else it follows the camera default: on for the DJI O3, as the Mac app) */
   private fillTouched = false;
+  /** the user set the "Max smoothness" switch (else it follows the camera default: on for the DJI O3) */
+  private visionTouched = false;
+  private visionSeq = 0;
   private syncParams: (() => void) | null = null;
   private planTimer = 0;
   private seekBusy = false;
@@ -252,6 +272,11 @@ export class App {
           ($('in-fill') as HTMLInputElement).checked = fillDefaultFor(m.summary.camera);
           this.syncParams?.();
         }
+        if (!this.visionTouched) {
+          ($('in-vision') as HTMLInputElement).checked = visionDefaultFor(m.summary.camera) && !m.summary.eisBaked;
+          this.syncParams?.();
+        }
+        this.renderVision();
         this.debug.clip = { ...this.debug.clip!, telemetry: m.summary };
         this.renderBadge();
         this.renderFacts();
@@ -276,7 +301,24 @@ export class App {
         this.debug.clip = { ...this.debug.clip!, timecal: m.result };
         this.log(`timecal ${m.result.status} applied=${m.result.applied} offset=${m.result.offsetMs?.toFixed(3) ?? '-'} ms`);
         this.renderFacts();
-        if (m.result.applied) this.requestPlan(true);
+        if (m.result.applied) this.requestPlan(true); // the pass starts once that plan is applied
+        else this.maybeStartVision();
+        break;
+      }
+      case 'vision': {
+        const v = c.vision;
+        if (v.state !== 'folding') return;
+        v.diag = m.diag;
+        this.log(`vision fold ok=${m.ok} ${m.message ?? ''} ${m.diag ? JSON.stringify(m.diag) : ''}`);
+        if (m.ok) {
+          v.state = 'done';
+          v.seconds = (v.seconds ?? 0) + (m.ms ?? 0) / 1000;
+          if (this.params.vision) this.requestPlan(true);
+        } else {
+          v.state = 'failed';
+          v.message = `Max smoothness isn’t available for this clip (${m.message}). Using the gyro alone.`;
+        }
+        this.renderVision();
         break;
       }
       case 'refiled': {
@@ -403,6 +445,38 @@ export class App {
           c.timecalAsked = true;
           this.postAnalysis({ type: 'timecal', gen: this.gen });
         }
+        this.maybeStartVision();
+        break;
+      }
+      case 'vision-progress': {
+        const c = this.clip; if (!c || m.id !== c.vision.id || c.vision.state !== 'running') return;
+        c.vision.done = m.done; c.vision.total = m.total; c.vision.fps = m.fps;
+        this.renderVision();
+        break;
+      }
+      case 'vision-done': {
+        const c = this.clip; if (!c || m.id !== c.vision.id || c.vision.state !== 'running') return;
+        c.vision.state = 'folding';
+        c.vision.stats = m.stats;
+        c.vision.seconds = m.stats.seconds;
+        this.log(`vision pass ${JSON.stringify(m.stats)}`);
+        let fold: Record<string, number> | undefined;
+        try { const f = new URLSearchParams(location.search).get('sp_vision_fold'); if (f) fold = JSON.parse(f); } catch { /* ignore */ }
+        this.analysis.postMessage({ type: 'vision', gen: this.gen, meas: m.meas, stats: m.stats, fold } satisfies AnalysisIn, [m.meas.buffer]);
+        this.renderVision();
+        break;
+      }
+      case 'vision-error': {
+        const c = this.clip; if (!c || m.id !== c.vision.id || c.vision.state !== 'running') return;
+        this.log(`vision error cancelled=${m.cancelled} ${m.message}`);
+        if (m.cancelled) { c.vision.state = 'idle'; }
+        else {
+          c.vision.state = 'failed';
+          c.vision.message = m.unavailable ? 'Max smoothness stopped: the video file could not be read. Using the gyro alone.'
+            : `Max smoothness couldn’t analyse this clip (${m.message}). Using the gyro alone.`;
+        }
+        this.renderVision();
+        this.updateExportButton();
         break;
       }
       case 'encoder': {
@@ -517,7 +591,7 @@ export class App {
       return;
     }
     this.log(`open ${file.name} ${file.size}`);
-    this.clip = { file, frames: 0, fps: 0, duration: 0, planId: 0, appliedPlanId: -1, inP: 0, outP: 0, pres: 0 };
+    this.clip = { file, frames: 0, fps: 0, duration: 0, planId: 0, appliedPlanId: -1, inP: 0, outP: 0, pres: 0, vision: { state: 'idle', id: 0 } };
     this.debug.clip = { name: file.name, frames: 0, fps: 0 };
     this.debug.planReady = false;
     this.debug.exportState = 'idle';
@@ -635,10 +709,10 @@ export class App {
 
     // stabilization controls
     const smooth = $('in-smooth') as HTMLInputElement, fov = $('in-fov') as HTMLInputElement, hz = $('in-horizon') as HTMLInputElement;
-    const fillEl = $('in-fill') as HTMLInputElement;
+    const fillEl = $('in-fill') as HTMLInputElement, visEl = $('in-vision') as HTMLInputElement;
     const fill = (el: HTMLInputElement) => el.style.setProperty('--fill', `${((+el.value - +el.min) / (+el.max - +el.min)) * 100}%`);
     const sync = () => {
-      this.params = { smoothness: +smooth.value, footprint: +fov.value, horizonLock: hz.checked, fill: fillEl.checked };
+      this.params = { smoothness: +smooth.value, footprint: +fov.value, horizonLock: hz.checked, fill: fillEl.checked, vision: visEl.checked };
       $('out-smooth').textContent = (+smooth.value).toFixed(2);
       $('out-fov').textContent = `${Math.round(+fov.value * 100)}% of sensor`;
       fill(smooth); fill(fov);
@@ -647,6 +721,7 @@ export class App {
     for (const el of [smooth, fov]) el.addEventListener('input', () => { sync(); this.requestPlan(); });
     hz.addEventListener('change', () => { sync(); this.requestPlan(true); });
     fillEl.addEventListener('change', () => { this.fillTouched = true; sync(); this.requestPlan(true); });
+    visEl.addEventListener('change', () => { this.visionTouched = true; sync(); this.visionToggled(); });
     this.syncParams = sync;
 
     this.bindExportOptions();
@@ -672,6 +747,77 @@ export class App {
     $('viewer').style.setProperty('--ar', String(a));
     $('viewer').classList.toggle('is-tall', a < 0.9);
     this.resizeCanvases();
+  }
+
+  // ───────────────────────── vision second pass ("Max smoothness") ─────────────────────────
+
+  private visionBusy(): boolean {
+    const v = this.clip?.vision;
+    return !!v && !!this.params.vision && (v.state === 'running' || v.state === 'folding');
+  }
+
+  /** Start the pass when it is wanted and the clip is ready: telemetry + a gyro plan on screen + timing settled. */
+  private maybeStartVision() {
+    const c = this.clip;
+    if (!c || !this.params.vision || c.vision.state !== 'idle' || this.exporting) return;
+    // the latest requested plan must be on the engine (its camera rows are what the pass measures against)
+    if (!c.tel || c.tel.eisBaked || c.telError || c.decodeError || !c.decoder || c.appliedPlanId < 1 || c.appliedPlanId !== c.planId) return;
+    if (new URLSearchParams(location.search).get('sp_vision') === 'off') return;
+    // the timing self-calibration first (it changes the camera rows the pass measures against)
+    if (c.timecalAsked && !c.timecal) return;
+    const q = new URLSearchParams(location.search);
+    const rng = q.get('sp_vision_range');
+    let first: number | undefined, last: number | undefined;
+    if (rng) { const [a, b] = rng.split(':').map(Number); if (Number.isFinite(a) && Number.isFinite(b)) { first = a; last = b; } }
+    c.vision = { state: 'running', id: ++this.visionSeq, done: 0, total: c.frames };
+    this.log(`vision start ${c.vision.id}${rng ? ' range ' + rng : ''}`);
+    this.postEngine({ type: 'vision', id: c.vision.id, first, last });
+    this.renderVision();
+    this.updateExportButton();
+  }
+
+  private visionToggled() {
+    const c = this.clip;
+    if (!c) return;
+    if (this.params.vision) {
+      if (c.vision.state === 'failed') c.vision = { state: 'idle', id: c.vision.id };
+      if (c.vision.state === 'done') this.requestPlan(true);
+      else this.maybeStartVision();
+    } else {
+      if (c.vision.state === 'running') this.postEngine({ type: 'vision-cancel' });
+      if (c.vision.state === 'done') this.requestPlan(true);
+    }
+    this.renderVision();
+    this.updateExportButton();
+  }
+
+  private renderVision() {
+    const c = this.clip;
+    const v = c?.vision;
+    this.debug.vision = v ? { ...v } : undefined;
+    const sub = $('vision-sub'), note = $('mode-note');
+    const on = !!this.params.vision;
+    let subText = 'A second pass reads the picture once and removes the last micro-jitter the gyro leaves';
+    let noteHtml = '<strong>Gyro-precise mode.</strong> Steered by the camera’s gyro alone.';
+    if (v && on) {
+      if (v.state === 'running') {
+        const f = v.total ? (v.done ?? 0) / v.total : 0;
+        subText = `Measuring the picture… ${Math.round(f * 100)}%${v.fps ? ` · ${Math.round(v.fps)} frames/s` : ''}`;
+        this.status(`Max smoothness: measuring motion… ${Math.round(f * 100)}% (preview paused)`, f);
+      } else if (v.state === 'folding') {
+        subText = 'Folding the measurement into the camera path…';
+        this.status('Max smoothness: refining the camera path…', 1);
+      } else if (v.state === 'done') {
+        subText = `Second pass done${v.seconds ? ` in ${v.seconds < 90 ? Math.round(v.seconds) + ' s' : (v.seconds / 60).toFixed(1) + ' min'}` : ''}`;
+        noteHtml = '<strong>Max smoothness.</strong> Gyro path refined by a vision pass over the whole clip.';
+      } else if (v.state === 'failed') {
+        subText = 'Not available for this clip — using the gyro alone';
+        noteHtml = `<strong>Gyro-precise mode.</strong> ${esc(v.message ?? '')}`;
+      }
+    }
+    if (v && (v.state !== 'running' && v.state !== 'folding') && $('viewer-status-text').textContent?.startsWith('Max smoothness')) this.status(null);
+    sub.textContent = subText;
+    note.innerHTML = noteHtml;
   }
 
   private status(text: string | null, f?: number) {
@@ -930,7 +1076,7 @@ export class App {
     $('clip-notes').innerHTML = diag.map(x => `<li>${esc(x)}</li>`).join('');
     $('clip-notes').hidden = !diag.length;
     const noStab = !!c.telError || !!t?.eisBaked;
-    for (const id of ['in-smooth', 'in-fov', 'in-horizon', 'in-fill']) ($(id) as HTMLInputElement).disabled = noStab || this.exporting;
+    for (const id of ['in-smooth', 'in-fov', 'in-horizon', 'in-fill', 'in-vision']) ($(id) as HTMLInputElement).disabled = noStab || this.exporting;
     $('warnings').innerHTML = w.join('');
     $('card-notes').hidden = w.length === 0;
     $('clip-summary').textContent = t ? t.camera : '';
@@ -1253,14 +1399,15 @@ export class App {
 
   private updateExportButton() {
     const c = this.clip;
+    const vBusy = !!c && this.visionBusy();
     const ok = !!c && !this.exporting && !!c.plan && c.appliedPlanId === c.planId && !!c.encoder?.codec && !c.tel?.eisBaked && !c.telError && !c.decodeError && !!c.decoder
-      && !!this.outGeo() && this.outFps() > 0;
+      && !!this.outGeo() && this.outFps() > 0 && !vBusy;
     ($('btn-export') as HTMLButtonElement).disabled = !ok;
-    $('btn-export-label').textContent = this.replanning() ? 'Re-planning…' : this.sinkKind() === 'fsa' ? 'Stabilize & save…' : 'Stabilize';
+    $('btn-export-label').textContent = vBusy ? 'Analysing for max smoothness…' : this.replanning() ? 'Re-planning…' : this.sinkKind() === 'fsa' ? 'Stabilize & save…' : 'Stabilize';
   }
 
   private lockControls(lock: boolean) {
-    for (const id of ['in-smooth', 'in-fov', 'in-horizon', 'in-fill', 'btn-play', 'sel-fps', 'in-custom-w', 'in-custom-fps', 'in-blur']) ($(id) as HTMLInputElement).disabled = lock;
+    for (const id of ['in-smooth', 'in-fov', 'in-horizon', 'in-fill', 'in-vision', 'btn-play', 'sel-fps', 'in-custom-w', 'in-custom-fps', 'in-blur']) ($(id) as HTMLInputElement).disabled = lock;
     if (!lock && (this.clip?.decodeError || !this.clip?.frames)) ($('btn-play') as HTMLButtonElement).disabled = true;
     for (const b of Array.from(document.querySelectorAll<HTMLButtonElement>('#card-export .seg button'))) b.disabled = lock;
     if (!lock) this.renderExportOptions();

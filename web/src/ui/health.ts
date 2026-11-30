@@ -10,6 +10,12 @@ export function fillDefaultFor(camera: string | null | undefined): boolean {
   return /^DJI O3\b/.test(camera ?? '');
 }
 
+/** "Max smoothness" (vision second pass) default per camera, as the desktop engine v8 (app_bridge.CAMERA_OPTION_DEFAULTS
+ *  optical): on for the DJI O3 only (on the Osmo Action 4 the closed loop made the result worse). */
+export function visionDefaultFor(camera: string | null | undefined): boolean {
+  return /^DJI O3\b/.test(camera ?? '');
+}
+
 export interface GyroNote { level: 'info' | 'warn'; text: string }
 
 const RULES: Array<[RegExp, (m: RegExpMatchArray) => GyroNote]> = [

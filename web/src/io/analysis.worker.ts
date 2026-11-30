@@ -10,6 +10,8 @@ import { injectReadFault, isReadFailure } from '../fileread';
 import { loadTelemetry } from '../telemetry';
 import { buildPlan } from '../plan';
 import { shiftTelemetry } from '../timecal';
+import { applyCorrection, defaultFoldParams, foldVision, frameOrientations } from '../vision/fold';
+import { MEAS_STRIDE } from '../vision/measure';
 import type { TimecalOut } from './timecal.worker';
 import type { AnalysisIn, AnalysisOut, PlanSummary, TelemetrySummary } from './protocol';
 
@@ -32,6 +34,10 @@ let timecalBusy = false;
 /** the last calibration stopped because the file could not be read */
 let timecalUnreadable = false;
 let ready: Promise<void> | null = null;
+/** the telemetry with the vision correction folded in (plans requested with params.vision use it), and the 1080p-eq
+ *  output focal of the latest plan (the fold's px thresholds) */
+let visionTel: Telemetry | null = null;
+let lastF1920 = 0;
 let busy = false;
 let pending: { gen: number; id: number; params: StabParams } | null = null;
 
@@ -52,7 +58,7 @@ function summarize(t: Telemetry): TelemetrySummary {
 async function analyze(gen: number, file: File) {
   const post = (m: Body, t: Transferable[] = []) => postFor(gen, m, t);
   tel = null;
-  clipFile = file; clipInfo = null; timeOffsetS = 0;
+  clipFile = file; clipInfo = null; timeOffsetS = 0; visionTel = null;
   timecalWorker?.terminate(); timecalWorker = null; timecalBusy = false; timecalUnreadable = false;
   let info;
   try {
@@ -97,11 +103,13 @@ async function runPlans() {
       const t0 = performance.now();
       try {
         let last = 0;
-        const built = buildPlan(shiftTelemetry(tel, timeOffsetS), req.params, f => {
+        const base = req.params.vision && visionTel ? visionTel : tel;
+        const built = buildPlan(shiftTelemetry(base, timeOffsetS), req.params, f => {
           const now = performance.now();
           if (now - last > 100) { last = now; post({ type: 'progress', stage: 'plan', f, id: req.id }); }
         });
         const ms = performance.now() - t0;
+        if (built.fx0 > 0 && built.outW > 0) lastF1920 = built.fx0 * 1920 / built.outW;
         // copy the small arrays (they may alias Telemetry arrays); transfer rowMats when it owns its buffer
         const plan = { ...built, framePts: Float64Array.from(built.framePts), outFx: Float32Array.from(built.outFx), lens: { ...built.lens } };
         const ownsBuffer = plan.rowMats.byteOffset === 0 && plan.rowMats.byteLength === plan.rowMats.buffer.byteLength && plan.rowMats.buffer instanceof ArrayBuffer;
@@ -172,6 +180,31 @@ async function startTimecal(gen: number) {
   w.postMessage({ file: clipFile, info: clipInfo, tel });
 }
 
+/** Fold the engine's vision measurements into a corrected camera path (vision/fold.ts). */
+function foldVisionPass(gen: number, meas: Float64Array | null, over?: Partial<import('../vision/fold').FoldParams>) {
+  if (gen !== curGen) return;
+  visionTel = null;
+  if (!meas) return;
+  const post = (m: Body) => postFor(gen, m);
+  if (!tel) { post({ type: 'vision', ok: false, message: 'No telemetry loaded' }); return; }
+  const t0 = performance.now();
+  try {
+    const t = tel;
+    const F = t.frameT.length;
+    if (meas.length !== F * MEAS_STRIDE) throw new Error(`measurement for ${meas.length / MEAS_STRIDE} frames, clip has ${F}`);
+    const frameT = Float64Array.from(t.frameT, x => x + timeOffsetS);
+    const f1920 = lastF1920 > 0 ? lastF1920 : t.lens.fx * 1920 / t.width;
+    const { corr, diag } = foldVision(meas, { frameT, readoutS: t.readoutS, srcH: t.height, f1920, segments: t.segments,
+      frameQ: frameOrientations(t, frameT) }, { ...defaultFoldParams(), ...(over ?? {}) });
+    if (!corr.t.length) { post({ type: 'vision', ok: false, diag, message: 'too few frames could be measured (too little texture or too much blur)' }); return; }
+    visionTel = applyCorrection(t, corr);
+    post({ type: 'vision', ok: true, diag, ms: performance.now() - t0 });
+  } catch (e) {
+    console.error(e);
+    post({ type: 'vision', ok: false, message: (e as Error).message ?? String(e) });
+  }
+}
+
 self.onmessage = (ev: MessageEvent<AnalysisIn>) => {
   const m = ev.data;
   if (m.type === 'analyze') {
@@ -183,6 +216,9 @@ self.onmessage = (ev: MessageEvent<AnalysisIn>) => {
     if (m.gen === curGen) void refile(m.gen, m.file);
   } else if (m.type === 'read-fault') {
     injectReadFault(clipFile, m.failures);
+  } else if (m.type === 'vision') {
+    const go = () => foldVisionPass(m.gen, m.meas, m.fold);
+    if (ready) void ready.then(go, go); else go();
   } else if (m.type === 'plan') {
     pending = { gen: m.gen, id: m.id, params: m.params };
     void runPlans();

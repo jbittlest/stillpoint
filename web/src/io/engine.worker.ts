@@ -30,6 +30,7 @@ import {
 import { chooseEncoder, codecOptions, type EncoderChoice } from './encode';
 import { clearOpfsExports, createSink } from './mux';
 import { planIndexer, renderClip } from './pipeline';
+import { runVisionPass } from '../vision/analyze';
 import type { DecoderInfo, EngineDebug, EngineIn, EngineOut, ErrorDetails, ExportSettings } from './protocol';
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
@@ -63,6 +64,8 @@ let playing = false;
 let playGen = 0;
 let playCtl: AbortController | null = null;
 let exporting: AbortController | null = null;
+/** the vision second pass in progress (holds the decoder lock) */
+let visionCtl: AbortController | null = null;
 /** warpers replaced while an export was using them; destroyed when it ends */
 const retired: Warper[] = [];
 
@@ -230,6 +233,7 @@ async function init(m: Extract<EngineIn, { type: 'init' }>) {
 }
 
 async function open(m: Extract<EngineIn, { type: 'open' }>) {
+  visionCtl?.abort();
   stopPlayback();
   seekCtl?.abort();
   seekGen++;
@@ -513,6 +517,50 @@ async function runExport(s: ExportSettings) {
   }
 }
 
+// ─────────── vision second pass ───────────
+
+/**
+ * Decode the clip once (the session's decoder, with its fallbacks) and measure the residual rotation of every frame
+ * against the current plan's camera rows (vision/analyze.ts). Holds the decoder lock: scrubbing waits meanwhile.
+ */
+async function runVision(m: Extract<EngineIn, { type: 'vision' }>) {
+  if (!session || !index || !plan || !device) {
+    post({ type: 'vision-error', id: m.id, cancelled: false, message: !device ? 'WebGPU is not available.' : 'The clip is not ready yet.' });
+    return;
+  }
+  if (!(plan as Plan & { virtQ?: Float64Array }).virtQ) {
+    post({ type: 'vision-error', id: m.id, cancelled: false, message: 'This plan has no camera path to measure against.' });
+    return;
+  }
+  visionCtl?.abort();
+  const ctl = (visionCtl = new AbortController());
+  stopPlayback();
+  seekCtl?.abort();
+  const release = await acquireDecoder();
+  try {
+    if (ctl.signal.aborted) throw new DOMException('Vision pass cancelled', 'AbortError');
+    releaseHeld();
+    const s = session, idx = index, p = plan, pi = planIndexer(p);
+    const first = Math.max(0, m.first ?? 0), last = Math.min(idx.n - 1, m.last ?? idx.n - 1);
+    const stream = s.frames(first, last, { purpose: 'export', signal: ctl.signal, gaps: 'skip', ...s.opts.limits.export });
+    const r = await runVisionPass({
+      device, plan: p, frames: stream, recordOf: pres => pi(idx.pts[pres]), total: last - first + 1, signal: ctl.signal,
+      onProgress: (done, total, fps) => post({ type: 'vision-progress', id: m.id, done, total, fps }),
+    });
+    post({ type: 'vision-done', id: m.id, meas: r.meas, stats: r.stats }, [r.meas.buffer]);
+  } catch (e0) {
+    const e = asFailure(e0, 'vision');
+    const cancelled = isAbort(e) || ctl.signal.aborted;
+    if (!cancelled) console.error(e);
+    const unavailable = e instanceof DecodeFailure && e.report.kind === 'file-unavailable';
+    post({ type: 'vision-error', id: m.id, cancelled, unavailable, message: cancelled ? 'cancelled' : e instanceof DecodeFailure ? e.message : errText(e) });
+  } finally {
+    if (visionCtl === ctl) visionCtl = null;
+    release();
+    if (heldPres >= 0 && !exporting && !playing) void seek(heldPres);
+  }
+}
+
 // ─────────── the same file, picked again ───────────
 
 /**
@@ -561,6 +609,8 @@ scope.onmessage = (ev: MessageEvent<EngineIn>) => {
       break;
     case 'export': void runExport(m.settings); break;
     case 'cancel': exporting?.abort(); break;
+    case 'vision': void runVision(m); break;
+    case 'vision-cancel': visionCtl?.abort(); break;
     case 'refile': serial(() => refile(m)); break;
     // test hook (window.__sp_readfault): the next N reads of the open clip fail with NotFoundError (Infinity = gone)
     case 'read-fault': injectReadFault(file, m.failures); break;

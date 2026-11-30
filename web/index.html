@@ -139,7 +139,11 @@
           <span><span class="switch-title">Full-frame fill</span><span class="switch-sub">Steadier at the same width: the edges come from neighbouring frames</span></span>
           <input type="checkbox" id="in-fill" class="switch" />
         </label>
-        <p class="fine mode-note" id="mode-note"><strong>Gyro-precise mode.</strong> The web version steers by the camera’s gyro alone. The Mac app adds a vision pass on top that isn’t in the browser yet.</p>
+        <label class="switch-row">
+          <span><span class="switch-title">Max smoothness (slower)</span><span class="switch-sub" id="vision-sub">A second pass reads the picture once and removes the last micro-jitter the gyro leaves</span></span>
+          <input type="checkbox" id="in-vision" class="switch" />
+        </label>
+        <p class="fine mode-note" id="mode-note"><strong>Gyro-precise mode.</strong> Steered by the camera’s gyro alone.</p>
       </section>
 
       <section class="card card-export" id="card-export">

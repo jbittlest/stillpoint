@@ -445,7 +445,8 @@ try {
       cdp.on('Browser.downloadWillBegin', e => c.downloads.set(e.guid, { name: e.suggestedFilename, state: 'started' }));
       cdp.on('Browser.downloadProgress', e => { const d = c.downloads.get(e.guid); if (d) d.state = e.state; });
       await page.setViewport({ width: 1440, height: 900, deviceScaleFactor: 1 });
-      const q = new URLSearchParams({ sink: 'opfs' });
+      // the vision second pass (default on for the O3) holds the decoder while it runs: off for the decoder scenarios
+      const q = new URLSearchParams({ sink: 'opfs', sp_vision: 'off' });
       if (sc.query) for (const [k, v] of new URLSearchParams(sc.query)) q.set(k, v);
       await page.goto(`${base}?${q}`, { waitUntil: 'load' });
       await page.waitForFunction(() => window.__stillpoint?.view === 'landing' && window.__stillpoint?.gpu, { timeout: 60000 });

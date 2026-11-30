@@ -14,6 +14,7 @@ import type { Plan } from '../src/types';
 import { runScaled, SCALED_MODES } from './gpu.scaled';
 import { runFill } from './gpu.fill';
 import { runTimecalMode } from './gpu.timecal';
+import { runVisionMode } from './gpu.vision';
 
 interface FixSample { i: number; offset: number; size: number; pts: number; key: boolean }
 interface FixRecord { k: number; sample: number; pts: number; outFx: number; rowMats: number[] }
@@ -765,6 +766,8 @@ const argList = (params.get('args') || '').split(',').filter(a => a && !a.starts
     else if (mode === 'variants') done(await variants(argList.length ? argList : Object.keys(FIXTURES)));
     else if (mode === 'selftest') done(await selftest());
     else if (mode === 'timecal') done(await runTimecalMode({ FIXTURES, decodeSample, fixturePlan, gpuDevice, frameBytes, post, log,
+      refSourceCoord, refSample, flags: argFlags, args: argList }));
+    else if (mode === 'vision') done(await runVisionMode({ FIXTURES, decodeSample, fixturePlan, gpuDevice, frameBytes, post, log,
       refSourceCoord, refSample, flags: argFlags, args: argList }));
     else if (mode === 'fill') done(await runFill({ FIXTURES, decodeSample, fixturePlan, gpuDevice, frameBytes, post, log,
       refSourceCoord, refSample, flags: argFlags, args: argList }));

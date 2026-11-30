@@ -283,7 +283,7 @@ try {
       cdp.on('Browser.downloadWillBegin', e => c.downloads.set(e.guid, { name: e.suggestedFilename, state: 'started' }));
       cdp.on('Browser.downloadProgress', e => { const d = c.downloads.get(e.guid); if (d) d.state = e.state; });
       await page.setViewport({ width: 1440, height: 900, deviceScaleFactor: 1 });
-      await page.goto(`${base}?sink=opfs&sp_timecal=off`, { waitUntil: 'load' });
+      await page.goto(`${base}?sink=opfs&sp_timecal=off&sp_vision=off`, { waitUntil: 'load' });
       await page.waitForFunction(() => window.__stillpoint?.view === 'landing' && window.__stillpoint?.gpu, { timeout: 60000 });
       const out = await sc.run(c);
       report.results[sc.name] = { ok: true, s: +((performance.now() - t0) / 1000).toFixed(1), ...out };

@@ -44,13 +44,20 @@ export type AnalysisIn =
   /** the same clip picked again after it became unreadable: check it matches (sample table) and read from it from now on */
   | { type: 'refile'; gen: number; file: File }
   /** test hook: the next `failures` reads of the current clip fail with NotFoundError (Infinity = the file is gone) */
-  | { type: 'read-fault'; failures: number };
+  | { type: 'read-fault'; failures: number }
+  /** vision second pass: per-record measurements from the engine (vision/measure.ts) -> fold -> corrected camera path
+   *  for plans requested with params.vision (null = forget the correction) */
+  | { type: 'vision'; gen: number; meas: Float64Array | null; stats?: import('../vision/analyze').VisionRunStats;
+      /** test / A-B overrides of the fold parameters (?sp_vision_fold={json}) */
+      fold?: Partial<import('../vision/fold').FoldParams> };
 
 /** every analysis message carries `gen`: the clip it belongs to (messages for an older clip are dropped) */
 export type AnalysisOut = ({ gen: number }) & (
   | { type: 'info'; info: Mp4Info }
   | { type: 'progress'; stage: 'telemetry' | 'plan' | 'timecal'; f: number; id?: number }
   | { type: 'timecal'; result: import('../timecal').TimecalResult }
+  /** the vision fold is ready (plans with params.vision use it) or failed (ok false: gyro only) */
+  | { type: 'vision'; ok: boolean; message?: string; diag?: import('../vision/fold').FoldDiagnostics; ms?: number }
   | { type: 'telemetry'; summary: TelemetrySummary }
   | { type: 'plan'; id: number; plan: Plan; summary: PlanSummary; ms: number }
   /** answer to 'refile': ok = same clip (same video samples / duration), now read from the new File */
@@ -105,6 +112,9 @@ export type EngineIn =
   | { type: 'probe-encoder'; id: number; bitrate: number; prefer?: OutCodec; width: number; height: number; fps: number }
   | { type: 'export'; settings: ExportSettings }
   | { type: 'cancel' }
+  /** vision second pass over presentation frames [first, last] (default: the whole clip) with the current plan */
+  | { type: 'vision'; id: number; first?: number; last?: number }
+  | { type: 'vision-cancel' }
   /** the same clip picked again after it became unreadable (checked by the UI + analysis worker): read from this File */
   | { type: 'refile'; file: File; info: Mp4Info }
   /** test hook: the next `failures` reads of the open clip fail with NotFoundError (Infinity = the file is gone) */
@@ -159,4 +169,8 @@ export type EngineOut =
   | { type: 'export-done'; result: RenderResult }
   | { type: 'export-error'; message: string; cancelled: boolean; details?: ErrorDetails }
   | { type: 'refiled'; ok: boolean }
+  | { type: 'vision-progress'; id: number; done: number; total: number; fps: number }
+  | { type: 'vision-done'; id: number; meas: Float64Array; stats: import('../vision/analyze').VisionRunStats }
+  /** cancelled: stopped on request; unavailable: the file could not be read */
+  | { type: 'vision-error'; id: number; message: string; cancelled: boolean; unavailable?: boolean }
   | { type: 'error'; message: string; details?: ErrorDetails };

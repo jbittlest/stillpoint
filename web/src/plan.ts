@@ -51,6 +51,9 @@ export interface StabParams {
    *  up to `overscan` x the source's short side where neighbouring frames saw the scene (default FILL_OVERSCAN_ON =
    *  0.06), and the plan carries the fill sources the renderer pulls those pixels from. false/undefined = off */
   fill?: boolean | { overscan?: number; params?: Partial<FillParams> };
+  /** vision second pass ("Max smoothness"): the analysis worker builds the plan from the camera path corrected by
+   *  the vision fold (vision/fold.ts) when one is ready for the clip; buildPlan itself ignores it */
+  vision?: boolean;
   /** advanced solver overrides */
   smooth?: Partial<SmoothOptions>;
   log?: (msg: string) => void;

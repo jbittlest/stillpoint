@@ -33,7 +33,12 @@ export interface StabParams {
   fovDeg?: number;
   /** source area fraction used by the output at identity, default ~0.60 */
   footprint?: number;
+  /** horizon lock v2 (smooth.ts; needs the camera's gravity estimate) */
   horizonLock?: boolean;
+  /** horizon lock strength 0..1 (default 1): the fraction of the bank beyond rollLimitDeg that is removed */
+  horizonStrength?: number;
+  /** bank up to this many degrees is kept (natural FPV feel); 0 = fully level (default) */
+  rollLimitDeg?: number;
   /** output frame size / aspect (outputGeometry); default = the source size (even-rounded). `fovDeg` is the OUTPUT's
    *  horizontal FOV; `footprint` is relative to the largest rectangle of the output aspect inside the source (so the
    *  default 0.60 means the same crop tightness for every aspect); `outFx` is in output px. */
@@ -361,7 +366,7 @@ export function buildPlan(tel: Telemetry, p: StabParams, onProgress?: (f: number
   }
   const res = optimizePath(prob, {
     smoothness: p.smoothness ?? 1, fx0: fx0Ref, fxMax: fx0Ref * maxZoom, allowZoom: maxZoom > 1,
-    horizonLock: !!p.horizonLock, onProgress: prog(0.2, fillOpt ? 0.9 : 0.97), log: p.log,
+    horizonLock: !!p.horizonLock, horizonStrength: p.horizonStrength ?? 1, rollLimitDeg: p.rollLimitDeg ?? 0, onProgress: prog(0.2, fillOpt ? 0.9 : 0.97), log: p.log,
     ...(cropExtend ? { cropExtend, cropExtendN: nAlong } : {}), ...(p.smooth ?? {}),
   });
   timings.path = (now() - t) / 1000;

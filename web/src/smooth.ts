@@ -32,6 +32,15 @@
  *   exact mapping and the zoom profile is its gap-bridged (2 s), slope-limited (4%/s) envelope: slow monotone ramps
  *   and plateaus, no breathing; the path is then repaired at that zoom.
  *
+ * Horizon lock v2 (smooth.py 'Horizon lock v2', ported): strength s (0..1) and a roll limit L. The horizon angle of a
+ * virtual camera is rho = atan2(g_x, g_y), g = Vᵀ·g_w (gravity 'down' in camera coordinates). Stage 1 is the ordinary
+ * (unlocked) path; an availability a_t (1 below / 0 above a steepness, an inverted-attitude and a tilt-rate threshold
+ * of the CAMERA path, eroded + ramped over ±0.35 s) says where the lock may act; the ideal roll change of the stage-1
+ * path is D = -a·s·(the part of its bank beyond L), and the largest fraction beta of D that keeps the crop feasible
+ * (16 px inner margin, exact mapping) is eroded + ramped over ±1 s. Stage 2 re-solves (the last two trust radii +
+ * repairs) from V1·Exp(beta·D·e_z) with w_horizon·a_t·Huber(f·dist(rho_t, [min(-L, tau_t), max(L, tau_t)])),
+ * tau = rho1 + beta·D (quadratic up to 0.5°, linear beyond: the crop always wins); its zoom is the stage-1 zoom.
+ *
  * Units: rotations in output px (u = f·delta), crop rows in SOURCE px, weights "per output pixel" as smooth.py.
  */
 import type { Lens } from './types';
@@ -69,7 +78,14 @@ export interface SmoothOptions {
   /** tightest allowed zoom (default 1.5·fx0) */
   fxMax?: number;
   allowZoom?: boolean;
+  /** horizon lock v2 (needs PathProblem.gravityW) */
   horizonLock?: boolean;
+  /** horizon lock strength 0..1: the fraction of the bank beyond rollLimitDeg that is removed (default 1) */
+  horizonStrength?: number;
+  /** bank up to this many degrees is left to the smoother (natural FPV feel); 0 = fully level (default) */
+  rollLimitDeg?: number;
+  /** horizon lock v2 tuning (smooth.py SmoothParams.horizon_*) */
+  horizon?: Partial<HorizonParams>;
   /** source-pixel margin kept inside the image (resampling kernel + border sampling), default 8 */
   marginPx?: number;
   /** full-frame fill (fill.ts coverageOverscan): F*4*cropExtendN source px by which the output border of frame k may
@@ -118,6 +134,54 @@ export interface SmoothOptions {
   debugInner?: (it: number, maxStepPx: number, detail: Record<string, number>) => void;
 }
 
+/** Horizon lock v2 parameters (smooth.py SmoothParams.horizon_*: angles in degrees, rates in deg/s, (full, none)). */
+export interface HorizonParams {
+  /** the horizon term is quadratic up to this excess, linear beyond */
+  huberDeg: number;
+  /** |optical-axis elevation| (full lock, no lock): near nadir / zenith rho is ill-defined */
+  steepDeg: [number, number];
+  /** |camera horizon angle|: rolling through / hanging inverted */
+  invertedDeg: [number, number];
+  /** camera tilt rate (angular rate minus its part about gravity: a flat yaw spin keeps the lock) */
+  rateDps: [number, number];
+  /** availability: eroded then ramped over ± this (s) */
+  fadeS: number;
+  /** crop-feasible leveling fraction: eroded + smoothed over ± this (s) */
+  cropFadeS: number;
+  /** extra source-px margin the leveled target keeps from the crop border */
+  marginPx: number;
+  /** crop-fraction search resolution (beta in 0, 1/n, ..., 1) */
+  fracs: number;
+  /** stage-2 SQP iterations (the last trust radii of the schedule; repairs follow) */
+  stage2Iters: number;
+}
+export const HORIZON_DEFAULTS: HorizonParams = {
+  huberDeg: 0.5, steepDeg: [60, 78], invertedDeg: [95, 135], rateDps: [300, 600], fadeS: 0.35, cropFadeS: 1.0,
+  marginPx: 16, fracs: 10, stage2Iters: 2,
+};
+
+/** What horizon lock v2 did (info.horizon). Angles in degrees, percentiles [50, 90, 95, 99] over fully available frames. */
+export interface HorizonInfo {
+  strength: number;
+  rollLimitDeg: number;
+  availMean: number;
+  fracAvailable: number;
+  fracOff: number;
+  fracSteep: number;
+  fracInverted: number;
+  fracFast: number;
+  /** mean leveled fraction (beta) where the lock is fully available */
+  betaMeanActive: number | null;
+  /** fraction of the frames that need leveling and get all of it */
+  fracFullLevel: number | null;
+  stage1AbsRollDeg: number[] | null;
+  targetAbsRollDeg: number[] | null;
+  finalAbsRollDeg?: number[] | null;
+  excessDeg?: number[] | null;
+  maxExcessDeg?: number;
+  stage2: boolean;
+}
+
 export interface SmoothInfo {
   runtimeS: number;
   fx0: number;
@@ -141,6 +205,8 @@ export interface SmoothInfo {
   jacBound: number;
   timings: Record<string, number>;
   iters: Array<Record<string, number>>;
+  /** horizon lock v2 diagnostics (only with horizonLock + gravity) */
+  horizon?: HorizonInfo;
 }
 
 export interface SmoothResult {
@@ -480,6 +546,142 @@ export function zoomEnvelope(need: Float64Array, rate: number, hold: number, zma
   return z;
 }
 
+// ================================================================================================= horizon lock v2
+
+const D2R = Math.PI / 180;
+const wrapPi = (a: number) => a - 2 * Math.PI * Math.floor((a + Math.PI) / (2 * Math.PI));
+/** 0 at/below lo, 1 at/above hi, C1 cubic in between (smooth.py _smoothstep). */
+export function smoothstep(x: number, lo: number, hi: number): number {
+  const t = Math.min(Math.max((x - lo) / Math.max(hi - lo, 1e-12), 0), 1);
+  return t * t * (3 - 2 * t);
+}
+
+/** Continuous runs [a, b) of equal segment id. */
+function groupsOf(seg: Int32Array): Array<[number, number]> {
+  const out: Array<[number, number]> = [];
+  let a = 0;
+  for (let k = 1; k <= seg.length; k++) if (k === seg.length || seg[k] !== seg[a]) { out.push([a, k]); a = k; }
+  return out;
+}
+
+/**
+ * smooth.py _erode_ramp: per group, a min-filter over ±n then a Gaussian (sigma n/3, truncated at ±n; 'nearest'
+ * edges), never above x. A drop of x is anticipated n frames early and ramped smoothly.
+ */
+export function erodeRamp(x: Float64Array, n: number, seg?: Int32Array): Float64Array {
+  const out = Float64Array.from(x);
+  if (n <= 0) return out;
+  const groups = groupsOf(seg ?? new Int32Array(x.length));
+  const sigma = n / 3, R = Math.floor(3 * sigma + 0.5);
+  const ker = new Float64Array(2 * R + 1);
+  let ks = 0;
+  for (let i = -R; i <= R; i++) { ker[i + R] = Math.exp(-0.5 * (i / sigma) ** 2); ks += ker[i + R]; }
+  for (let i = 0; i < ker.length; i++) ker[i] /= ks;
+  for (const [a, b] of groups) {
+    const L = b - a;
+    if (L < 1) continue;
+    const e = new Float64Array(L);
+    const cl = (i: number) => (i < 0 ? 0 : i >= L ? L - 1 : i);
+    for (let i = 0; i < L; i++) {
+      let v = Infinity;
+      for (let d = -n; d <= n; d++) v = Math.min(v, x[a + cl(i + d)]);
+      e[i] = v;
+    }
+    for (let i = 0; i < L; i++) {
+      let v = 0;
+      for (let d = -R; d <= R; d++) v += ker[d + R] * e[cl(i + d)];
+      out[a + i] = Math.min(v, x[a + i]);
+    }
+  }
+  return out;
+}
+
+/** g = Vᵀ g_w of frame k (camera coordinates: x right, y down, z forward) into g[0..2]; returns nothing. */
+function gravityCam(Vm: Float64Array, o: number, G: Float64Array, k: number, g: Float64Array): void {
+  const a = G[3 * k], b = G[3 * k + 1], c = G[3 * k + 2];
+  g[0] = Vm[o] * a + Vm[o + 3] * b + Vm[o + 6] * c;
+  g[1] = Vm[o + 1] * a + Vm[o + 4] * b + Vm[o + 7] * c;
+  g[2] = Vm[o + 2] * a + Vm[o + 5] * b + Vm[o + 8] * c;
+}
+
+/**
+ * smooth.py horizon_angles: for orientations q (F*4, camera->world) and gravity 'down' gW (F*3): rho = atan2(g_x, g_y)
+ * the horizon angle (0 = level) and elev = asin(g_z) the optical-axis elevation below the horizon (rad).
+ */
+export function horizonAngles(q: Float64Array, gW: Float64Array): { rho: Float64Array; elev: Float64Array; g: Float64Array } {
+  const F = q.length >> 2;
+  const rho = new Float64Array(F), elev = new Float64Array(F), g = new Float64Array(3 * F);
+  const M = new Float64Array(9), t = new Float64Array(3);
+  for (let k = 0; k < F; k++) {
+    quatToMatInto(M, 0, q, 4 * k);
+    gravityCam(M, 0, gW, k, t);
+    g[3 * k] = t[0]; g[3 * k + 1] = t[1]; g[3 * k + 2] = t[2];
+    rho[k] = Math.atan2(t[0], t[1]);
+    elev[k] = Math.asin(Math.min(Math.max(t[2], -1), 1));
+  }
+  return { rho, elev, g };
+}
+
+/** smooth.py horizon_jacobian: d rho / d delta for V -> V·Exp(delta), = (-g_z g_x, -g_z g_y, n²)/n², n² floored. */
+export function horizonJacobianInto(gx: number, gy: number, gz: number, out: Float64Array, o: number, n2Min = 0.04): void {
+  const n2 = Math.max(gx * gx + gy * gy, n2Min);
+  out[o] = -gz * gx / n2; out[o + 1] = -gz * gy / n2; out[o + 2] = 1;
+}
+
+/**
+ * smooth.py horizon_availability: per-frame lock availability a in [0,1] of the camera path R (F*4): steepness x
+ * inverted attitude x tilt rate, each a smoothstep between its (full, none) thresholds, eroded + ramped over ±fadeS.
+ */
+export function horizonAvailability(R: Float64Array, gW: Float64Array, fps: number, seg: Int32Array, hp: HorizonParams) {
+  const F = R.length >> 2;
+  const { rho, elev } = horizonAngles(R, gW);
+  const tilt = new Float64Array(F);
+  const tq = new Float64Array(8);
+  for (let k = 0; k + 1 < F; k++) {
+    let tl = 0;
+    if (seg[k] === seg[k + 1]) {
+      // world-frame angular velocity log(R_{k+1} conj(R_k)) * fps
+      const c = [R[4 * k], -R[4 * k + 1], -R[4 * k + 2], -R[4 * k + 3]];
+      qmulInto(tq, 0, R, 4 * k + 4, c, 0);
+      qlogInto(tq, 4, tq, 0);
+      const wx = tq[4] * fps, wy = tq[5] * fps, wz = tq[6] * fps;
+      let mx = gW[3 * k] + gW[3 * k + 3], my = gW[3 * k + 1] + gW[3 * k + 4], mz = gW[3 * k + 2] + gW[3 * k + 5];
+      const mn = Math.max(Math.hypot(mx, my, mz), 1e-12);
+      mx /= mn; my /= mn; mz /= mn;
+      const d = wx * mx + wy * my + wz * mz;
+      tl = Math.hypot(wx - d * mx, wy - d * my, wz - d * mz);
+    }
+    tilt[k] = Math.max(tilt[k], tl);
+    tilt[k + 1] = Math.max(tilt[k + 1], tl);
+  }
+  const a0 = new Float64Array(F);
+  let nSteep = 0, nInv = 0, nFast = 0;
+  for (let k = 0; k < F; k++) {
+    const as = 1 - smoothstep(Math.abs(elev[k]) / D2R, hp.steepDeg[0], hp.steepDeg[1]);
+    const ai = 1 - smoothstep(Math.abs(rho[k]) / D2R, hp.invertedDeg[0], hp.invertedDeg[1]);
+    const ar = 1 - smoothstep(tilt[k] / D2R, hp.rateDps[0], hp.rateDps[1]);
+    if (as < 0.5) nSteep++;
+    if (ai < 0.5) nInv++;
+    if (ar < 0.5) nFast++;
+    a0[k] = as * ai * ar;
+  }
+  const a = erodeRamp(a0, Math.round(hp.fadeS * fps), seg);
+  let sum = 0, nAv = 0, nOff = 0;
+  for (let k = 0; k < F; k++) { sum += a[k]; if (a[k] >= 0.99) nAv++; if (a[k] <= 0.01) nOff++; }
+  return { a, diag: { fracSteep: nSteep / F, fracInverted: nInv / F, fracFast: nFast / F, availMean: sum / F,
+    fracAvailable: nAv / F, fracOff: nOff / F } };
+}
+
+function pcts(x: number[]): number[] | null {
+  const v = x.filter(Number.isFinite).sort((p, q) => p - q);
+  if (!v.length) return null;
+  // numpy percentile (linear)
+  return [50, 90, 95, 99].map(p => {
+    const r = (p / 100) * (v.length - 1), i = Math.floor(r), f = r - i;
+    return Math.round((v[i] + (i + 1 < v.length ? f * (v[i + 1] - v[i]) : 0)) * 1000) / 1000;
+  });
+}
+
 // ================================================================================================= the optimizer
 
 export function optimizePath(P: PathProblem, opt: SmoothOptions): SmoothResult {
@@ -531,7 +733,12 @@ export function optimizePath(P: PathProblem, opt: SmoothOptions): SmoothResult {
   const fps = P.fps > 0 ? P.fps : 59.94;
   const seg = segIds(F, P.segments);
   const srcF = Math.max(P.lens.fx, P.lens.fy);
-  const horizon = !!opt.horizonLock && !!P.gravityW;
+  // horizon lock v2: stage 2 only (hzOn), per-frame weight / allowed-interval centre and half-width (rad)
+  const hp: HorizonParams = { ...HORIZON_DEFAULTS, ...(opt.horizon ?? {}) };
+  const sLock = Math.min(Math.max(opt.horizonStrength ?? 1, 0), 1);
+  const horizonWanted = !!opt.horizonLock && !!P.gravityW && sLock > 0;
+  let hzOn = false;
+  const hzW = new Float64Array(F), hzC = new Float64Array(F), hzHalf = new Float64Array(F);
 
   const V = Float64Array.from(P.camQ);
   qfixSignInPlace(V);
@@ -649,8 +856,10 @@ export function optimizePath(P: PathProblem, opt: SmoothOptions): SmoothResult {
   const x0 = new Float64Array(3 * F);   // f·Log(V_tᵀV_{t+1}) (px/frame) per pair
   const B = new Float64Array(9 * F);    // Jr⁻¹(phi0_k)
   const fphi = new Float64Array(3 * F); // f·phi0_k
-  const hz = new Float64Array(3 * F);   // horizon: ∂g_x/∂delta (per rad)
-  const g0x = new Float64Array(F);      // horizon: f·g_x
+  const hzJ = new Float64Array(3 * F);  // horizon: d rho / d delta (per rad = per px of u in px units)
+  const hzE0 = new Float64Array(F);     // horizon: f·wrap(rho - centre) (px)
+  const g3 = new Float64Array(3);
+  const cHub = f * hp.huberDeg * D2R;   // Huber knee (px)
   const Hfid = new Float64Array(9 * F); // 2·w_fid·BᵀB + 2·prox·I
   // Exact Gauss-Newton products of the velocity operator (w_t = x0_t + E1_t u_{t+1} + E0_t u_t, E0 = -Jl, E1 = Jr):
   // per pair t, 11 3x3 blocks: [0] E0ᵀE0 [1] E1ᵀE1 [2] E1ᵀE0 (s = t) ; [3..6] E_tᵀ(a) E_{t-1}(b) for (a,b) =
@@ -695,14 +904,11 @@ export function optimizePath(P: PathProblem, opt: SmoothOptions): SmoothResult {
             + (c === d ? w2p : 0);
         }
       }
-      if (horizon) {
-        const G = P.gravityW!, o = 9 * t;
-        // g0 = Vᵀ g_w
-        const gx = Vm[o] * G[3 * t] + Vm[o + 3] * G[3 * t + 1] + Vm[o + 6] * G[3 * t + 2];
-        const gy = Vm[o + 1] * G[3 * t] + Vm[o + 4] * G[3 * t + 1] + Vm[o + 7] * G[3 * t + 2];
-        const gz = Vm[o + 2] * G[3 * t] + Vm[o + 5] * G[3 * t + 1] + Vm[o + 8] * G[3 * t + 2];
-        hz[3 * t] = 0; hz[3 * t + 1] = -gz; hz[3 * t + 2] = gy;
-        g0x[t] = f * gx;
+      if (hzOn && hzW[t] > 0) {
+        // horizon angle of the iterate and its exact first-order sensitivity (smooth.py horizon_angles / _jacobian)
+        gravityCam(Vm, 9 * t, P.gravityW!, t, g3);
+        horizonJacobianInto(g3[0], g3[1], g3[2], hzJ, 3 * t);
+        hzE0[t] = f * wrapPi(Math.atan2(g3[0], g3[1]) - hzC[t]);
       }
     }
     for (let t = 0; t < F; t++) {
@@ -795,7 +1001,10 @@ export function optimizePath(P: PathProblem, opt: SmoothOptions): SmoothResult {
       const r1 = fphi[p + 1] + B[o + 3] * u0 + B[o + 4] * u1 + B[o + 5] * u2;
       const r2 = fphi[p + 2] + B[o + 6] * u0 + B[o + 7] * u1 + B[o + 8] * u2;
       phi += W.fid * (r0 * r0 + r1 * r1 + r2 * r2) + W.prox * (u0 * u0 + u1 * u1 + u2 * u2);
-      if (horizon) { const rh = g0x[k] + hz[p] * u0 + hz[p + 1] * u1 + hz[p + 2] * u2; phi += W.horizon * rh * rh; }
+      if (hzOn && hzW[k] > 0) {   // Huber on the excess beyond the allowed interval
+        const x = Math.abs(hzE0[k] + hzJ[p] * u0 + hzJ[p + 1] * u1 + hzJ[p + 2] * u2) - f * hzHalf[k];
+        if (x > 0) phi += hzW[k] * (x <= cHub ? x * x : 2 * cHub * x - cHub * cHub);
+      }
     }
     for (let i = 0; i < crows.n; i++) {
       const p = 3 * crows.k[i];
@@ -872,7 +1081,7 @@ export function optimizePath(P: PathProblem, opt: SmoothOptions): SmoothResult {
         Q0[t] += w2v;
       }
       // ---- per-frame exact blocks: fidelity, horizon, prox, box
-      const w2f = 2 * W.fid, w2p = 2 * W.prox, w2h = 2 * W.horizon;
+      const w2f = 2 * W.fid, w2p = 2 * W.prox;
       for (let k = 0; k < F; k++) {
         const p = 3 * k, o = 9 * k;
         const u0 = u[p], u1 = u[p + 1], u2 = u[p + 2];
@@ -883,13 +1092,19 @@ export function optimizePath(P: PathProblem, opt: SmoothOptions): SmoothResult {
           grad[p + c] += w2f * (B[o + c] * r0 + B[o + 3 + c] * r1 + B[o + 6 + c] * r2) + w2p * u[p + c];
         }
         for (let c = 0; c < 9; c++) Hb[o + c] = Hfid[o + c];
-        if (horizon) {
-          const h0 = hz[p], h1 = hz[p + 1], h2 = hz[p + 2];
-          const rh = g0x[k] + h0 * u0 + h1 * u1 + h2 * u2;
-          grad[p] += w2h * h0 * rh; grad[p + 1] += w2h * h1 * rh; grad[p + 2] += w2h * h2 * rh;
-          Hb[o] += w2h * h0 * h0; Hb[o + 1] += w2h * h0 * h1; Hb[o + 2] += w2h * h0 * h2;
-          Hb[o + 3] += w2h * h1 * h0; Hb[o + 4] += w2h * h1 * h1; Hb[o + 5] += w2h * h1 * h2;
-          Hb[o + 6] += w2h * h2 * h0; Hb[o + 7] += w2h * h2 * h1; Hb[o + 8] += w2h * h2 * h2;
+        if (hzOn && hzW[k] > 0) {
+          // Huber excess: exact gradient; curvature 2w (quadratic part) or its MM majorizer 2w·c/x (linear part)
+          const h0 = hzJ[p], h1 = hzJ[p + 1], h2 = hzJ[p + 2];
+          const e = hzE0[k] + h0 * u0 + h1 * u1 + h2 * u2;
+          const x = Math.abs(e) - f * hzHalf[k];
+          if (x > 0) {
+            const d1 = hzW[k] * 2 * Math.min(x, cHub) * (e >= 0 ? 1 : -1);
+            grad[p] += d1 * h0; grad[p + 1] += d1 * h1; grad[p + 2] += d1 * h2;
+            const cw = 2 * hzW[k] * (x <= cHub ? 1 : cHub / x);
+            Hb[o] += cw * h0 * h0; Hb[o + 1] += cw * h0 * h1; Hb[o + 2] += cw * h0 * h2;
+            Hb[o + 3] += cw * h1 * h0; Hb[o + 4] += cw * h1 * h1; Hb[o + 5] += cw * h1 * h2;
+            Hb[o + 6] += cw * h2 * h0; Hb[o + 7] += cw * h2 * h1; Hb[o + 8] += cw * h2 * h2;
+          }
         }
       }
       // ---- crop rows: smoothed penalty gradient at u (Hessian blocks added after the base assembly)
@@ -1121,6 +1336,85 @@ export function optimizePath(P: PathProblem, opt: SmoothOptions): SmoothResult {
     viol = sqp([trs[trs.length - 1]], 1, nRepair, 'zoom');
   }
   timings.zoom += now() - tZ;
+
+  // ------------------------------------------------------------------ horizon lock v2, stage 2 (smooth.py)
+  if (horizonWanted) {
+    const tH = now();
+    updateVm();
+    const G = P.gravityW!;
+    const { a, diag } = horizonAvailability(R, G, fps, seg, hp);
+    const rho1 = horizonAngles(V, G).rho;
+    const L = Math.max(0, opt.rollLimitDeg ?? 0) * D2R;
+    const D = new Float64Array(F);
+    for (let k = 0; k < F; k++) D[k] = -a[k] * sLock * Math.sign(rho1[k]) * Math.max(Math.abs(rho1[k]) - L, 0);
+    // the largest fraction of D that keeps every border sample hp.marginPx inside the crop (exact mapping)
+    const pts = borderSamples(P.outW, P.outH, 5, 5);
+    const Mk = new Float64Array(9), qk = new Float64Array(8);
+    const feasible = (k: number, frac: number): boolean => {
+      qexpInto(qk, 4, 0, 0, frac * D[k]);
+      qmulInto(qk, 0, V, 4 * k, qk, 4);
+      quatToMatInto(Mk, 0, qk, 0);
+      const fo = fx0 * Math.exp(zeta[k]);
+      for (let s = 0; s < pts.length / 2; s++) {
+        mapper.map(k, Mk, 0, fo, pts[2 * s], pts[2 * s + 1], false);
+        if (mr[2] <= 0 || slack(k, mr[0], mr[1]) < hp.marginPx) return false;
+      }
+      return true;
+    };
+    const betaRaw = new Float64Array(F).fill(1);
+    const nb = Math.max(1, Math.ceil(Math.log2(Math.max(2, hp.fracs))));
+    for (let k = 0; k < F; k++) {
+      if (Math.abs(D[k]) <= 1e-5 || feasible(k, 1)) continue;
+      let lo = 0, hi = 1;
+      for (let b = 0; b < nb; b++) { const mid = 0.5 * (lo + hi); if (feasible(k, mid)) lo = mid; else hi = mid; }
+      betaRaw[k] = lo;
+    }
+    // the leveled FRACTION is eroded + ramped in time: smooth, and never above the per-frame feasible fraction
+    const beta = erodeRamp(betaRaw, Math.round(hp.cropFadeS * fps), seg);
+    let any = false;
+    const st1: number[] = [], tgt: number[] = [];
+    let bSum = 0, bN = 0, fullN = 0, needN = 0;
+    for (let k = 0; k < F; k++) {
+      const tau = rho1[k] + beta[k] * D[k];
+      const lo = Math.min(-L, tau), hi = Math.max(L, tau);
+      hzC[k] = 0.5 * (lo + hi); hzHalf[k] = 0.5 * (hi - lo);
+      hzW[k] = a[k] >= 0.02 ? W.horizon * a[k] : 0;
+      if (hzW[k] > 0) any = true;
+      if (a[k] >= 0.99) {
+        st1.push(Math.abs(rho1[k]) / D2R); tgt.push(Math.abs(tau) / D2R);
+        bSum += beta[k]; bN++;
+        if (Math.abs(D[k]) > 1e-5) { needN++; if (beta[k] >= 0.99) fullN++; }
+      }
+    }
+    const hinfo: HorizonInfo = {
+      strength: sLock, rollLimitDeg: L / D2R, ...diag, betaMeanActive: bN ? bSum / bN : null,
+      fracFullLevel: needN ? fullN / needN : null, stage1AbsRollDeg: pcts(st1), targetAbsRollDeg: pcts(tgt), stage2: any,
+    };
+    if (any) {
+      // stage 2 from the leveled target V1·Exp(beta·D·e_z), the horizon term on, the stage-1 zoom kept
+      for (let k = 0; k < F; k++) {
+        qexpInto(qk, 4, 0, 0, beta[k] * D[k]);
+        qmulInto(qk, 0, V, 4 * k, qk, 4);
+        V[4 * k] = qk[0]; V[4 * k + 1] = qk[1]; V[4 * k + 2] = qk[2]; V[4 * k + 3] = qk[3];
+        qnormalizeInPlace(V, 4 * k);
+      }
+      hzOn = true;
+      const n2 = Math.max(1, Math.min(hp.stage2Iters, trs.length));
+      viol = sqp(trs.slice(trs.length - n2), n2, n2 + nRepair, 'horizon');
+      const rhoF = horizonAngles(V, G).rho;
+      const fin: number[] = [], exc: number[] = [];
+      let mxE = 0;
+      for (let k = 0; k < F; k++) {
+        if (a[k] < 0.99) continue;
+        const e = Math.max(Math.abs(wrapPi(rhoF[k] - hzC[k])) - hzHalf[k], 0) / D2R;
+        fin.push(Math.abs(rhoF[k]) / D2R); exc.push(e); mxE = Math.max(mxE, e);
+      }
+      Object.assign(hinfo, { finalAbsRollDeg: pcts(fin), excessDeg: pcts(exc), maxExcessDeg: mxE });
+    }
+    info.horizon = hinfo;
+    timings.horizon = now() - tH;
+    log(`[smooth] horizon lock: ${JSON.stringify(hinfo)}`);
+  }
 
   // ------------------------------------------------------------------ dense verification + repair
   const dense = denseBorder(P.outW, P.outH, 24);

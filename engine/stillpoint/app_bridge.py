@@ -638,7 +638,8 @@ def _engine_has_horizon_lock() -> bool:
 #   Engine v8 optical closed loop (work/gate/v8_optical, 2026-11-29, 10 O3 + 5 OA4 window analyses, ProRes, same judge):
 #           DJI O3 vs the v7 default: HF -16 % [-25, -6], calm -14 %, 8-30 Hz -29 %, roll -23 %, 8-30 Hz roll -33 %,
 #           jello / row / corner wobble tie, jumps >1 px 27 -> 21; ~2.5x analysis time. OA4: worse (8-30 Hz +27 %,
-#           roll +49 %, calm x2) -> no entry (its loop stays off).
+#           roll +49 %, calm x2) -> no entry (its loop stays off). O4 Pro (work/gate/v8_optical/o4.md, 4 windows):
+#           worse (8-30 Hz +23 %, 8-30 Hz roll x1.9, nothing better; ~9x analysis time) -> no entry.
 CAMERA_OPTION_DEFAULTS: dict[str, dict] = {
     'DJI O3': {'fill': True, 'fill_overscan': 0.06, 'optical': True},
 }

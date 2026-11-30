@@ -52,6 +52,7 @@ export function aspectLabel(w: number, h: number): string {
   if (Math.abs(r - 16 / 9) < 0.02) return '16:9';
   if (Math.abs(r - 4 / 3) < 0.02) return '4:3';
   if (Math.abs(r - 1) < 0.02) return '1:1';
+  if (Math.abs(r - 4 / 5) < 0.02) return '4:5';
   if (Math.abs(r - 9 / 16) < 0.02) return '9:16';
   return r.toFixed(2) + ':1';
 }

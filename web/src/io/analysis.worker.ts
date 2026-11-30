@@ -8,6 +8,7 @@ import type { StabParams } from '../ui/contracts';
 import { mainVideoTrack, openMp4 } from '../mp4';
 import { injectReadFault, isReadFailure } from '../fileread';
 import { loadTelemetry } from '../telemetry';
+import { checkTelemetry, withRepairedAttitude, type GyroHealthReport } from '../gyrohealth';
 import { buildPlan } from '../plan';
 import { shiftTelemetry } from '../timecal';
 import { applyCorrection, defaultFoldParams, foldVision, frameOrientations } from '../vision/fold';
@@ -24,6 +25,10 @@ const postFor = (gen: number, m: Body, transfer: Transferable[] = []) => {
 };
 
 let tel: Telemetry | null = null;
+/** gyro health (gyrohealth.ts): the attitude as recorded, and with its false bursts repaired (null: none found) */
+let telAsRecorded: Telemetry | null = null;
+let telRepaired: Telemetry | null = null;
+let health: GyroHealthReport | null = null;
 let clipFile: File | null = null;
 let clipInfo: import('../types').Mp4Info | null = null;
 /** calibrated picture offset of the current clip (s; 0 = the camera's own timing) */
@@ -51,13 +56,13 @@ function summarize(t: Telemetry): TelemetrySummary {
   return {
     camera: t.camera, width: t.width, height: t.height, fps: t.fps, frames: t.framePts.length, imuRate: t.imuRate,
     hasHighrate: t.hasHighrate, eisBaked: t.eisBaked, readoutS: t.readoutS, lensModel: t.lens.model, warnings: t.warnings,
-    medianExposureS: median(t.exposureS),
+    medianExposureS: median(t.exposureS), gravity: !!t.gravityQ && t.gravityQ.length === t.imuQ.length,
   };
 }
 
 async function analyze(gen: number, file: File) {
   const post = (m: Body, t: Transferable[] = []) => postFor(gen, m, t);
-  tel = null;
+  tel = null; telAsRecorded = null; telRepaired = null; health = null;
   clipFile = file; clipInfo = null; timeOffsetS = 0; visionTel = null;
   timecalWorker?.terminate(); timecalWorker = null; timecalBusy = false; timecalUnreadable = false;
   let info;
@@ -76,8 +81,16 @@ async function analyze(gen: number, file: File) {
       if (now - last > 100 || f >= 1) { last = now; post({ type: 'progress', stage: 'telemetry', f }); }
     });
     if (gen !== curGen) return;
-    tel = t;
-    post({ type: 'telemetry', summary: summarize(tel) });
+    tel = telAsRecorded = t;
+    // O4 Pro / O4 false gyro bursts: always checked (report), repaired only for plans asking for it (params.gyroRepair)
+    if (!t.eisBaked) {
+      try {
+        const g = checkTelemetry(t);
+        health = g.report;
+        telRepaired = g.repairedQ ? withRepairedAttitude(t, g.repairedQ) : null;
+      } catch (e) { console.warn('[stillpoint] gyro health check failed', e); }
+    }
+    post({ type: 'telemetry', summary: { ...summarize(tel), ...(health ? { gyroHealth: health } : {}) } });
   } catch (e) {
     console.error(e);
     post({ type: 'error', stage: 'telemetry', message: (e as Error).message ?? String(e), unavailable: isReadFailure(e) });
@@ -86,7 +99,10 @@ async function analyze(gen: number, file: File) {
 
 function planSummary(p: import('../types').Plan): PlanSummary {
   const fx = median(p.outFx);
-  return { outW: p.outW, outH: p.outH, srcW: p.srcW, srcH: p.srcH, frames: p.framePts.length, outFx: fx, hfovDeg: (2 * Math.atan((p.outW / 2) / fx) * 180) / Math.PI };
+  const hz = (p as Partial<import('../plan').PlanEx>).smoothInfo?.horizon;
+  return { outW: p.outW, outH: p.outH, srcW: p.srcW, srcH: p.srcH, frames: p.framePts.length, outFx: fx, hfovDeg: (2 * Math.atan((p.outW / 2) / fx) * 180) / Math.PI,
+    ...(hz ? { horizon: { fracAvailable: hz.fracAvailable, fracFullLevel: hz.fracFullLevel, finalAbsRollP50: hz.finalAbsRollDeg?.[0] ?? null,
+      stage1AbsRollP50: hz.stage1AbsRollDeg?.[0] ?? null } } : {}) };
 }
 
 async function runPlans() {
@@ -100,6 +116,9 @@ async function runPlans() {
       if (ready) await ready;
       if (req.gen !== curGen) continue;
       if (!tel) { post({ type: 'error', stage: 'plan', id: req.id, message: 'No telemetry loaded' }); continue; }
+      // the attitude this plan wants (recorded / bursts repaired): switching it drops a vision fold of the other one
+      const want = req.params.gyroRepair && telRepaired ? telRepaired : telAsRecorded ?? tel;
+      if (want !== tel) { tel = want; visionTel = null; }
       const t0 = performance.now();
       try {
         let last = 0;

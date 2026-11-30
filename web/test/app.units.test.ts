@@ -7,6 +7,7 @@ import { FrameIndex } from '../src/io/decode';
 import { planIndexer } from '../src/io/pipeline';
 import type { Mp4Track, Plan } from '../src/types';
 import { fillDefaultFor, gyroHealthNotes, timingFact } from '../src/ui/health';
+import { exportFileName, uniqueName } from '../src/ui/exportopts';
 
 describe('format', () => {
   it('times', () => {
@@ -245,5 +246,24 @@ describe('timing fact', () => {
     expect(timingFact({ status: 'ok', applied: false, offsetMs: 0.03 }, true)).toBe('Camera timing confirmed by the picture');
     expect(timingFact({ status: 'ok', applied: false, offsetMs: -0.3 }, true)).toMatch(/−0\.30 ms, not certain/);
     expect(timingFact({ status: 'no window with enough rotation', applied: false }, true)).toMatch(/too little motion/);
+  });
+});
+
+describe('export file names (as the Mac app)', () => {
+  it('is <clip>_stillpoint.mp4 with the default options (unchanged)', () => {
+    expect(exportFileName('DJI_0026.MP4', {})).toBe('DJI_0026_stillpoint.mp4');
+    expect(exportFileName('DJI_0026.MP4', { resized: false, width: 3840, height: 2160, outFps: 59.94, srcFps: 59.94 })).toBe('DJI_0026_stillpoint.mp4');
+  });
+  it('names what differs from the source: size / aspect, frame rate, slow motion, LUT', () => {
+    expect(exportFileName('DJI_0026.MP4', { resized: true, width: 1920, height: 1080 })).toBe('DJI_0026_stillpoint_1920x1080.mp4');
+    expect(exportFileName('a.mov', { outFps: 23.976, srcFps: 59.94 })).toBe('a_stillpoint_23.98fps.mp4');
+    expect(exportFileName('a.mov', { outFps: 30, srcFps: 59.94 })).toBe('a_stillpoint_30fps.mp4');
+    expect(exportFileName('a.mov', { outFps: 29.97, srcFps: 59.94, slowmo: true })).toBe('a_stillpoint_slowmo30.mp4');
+    expect(exportFileName('a.mov', { resized: true, width: 1080, height: 1920, lut: true })).toBe('a_stillpoint_1080x1920_lut.mp4');
+  });
+  it('makes names unique like the Mac app ("x 2.mp4", "x 3.mp4")', () => {
+    expect(uniqueName('x.mp4', [])).toBe('x.mp4');
+    expect(uniqueName('x.mp4', ['X.MP4'])).toBe('x 2.mp4');
+    expect(uniqueName('x.mp4', ['x.mp4', 'x 2.mp4'])).toBe('x 3.mp4');
   });
 });

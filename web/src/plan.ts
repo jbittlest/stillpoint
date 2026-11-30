@@ -56,6 +56,8 @@ export interface StabParams {
    *  up to `overscan` x the source's short side where neighbouring frames saw the scene (default FILL_OVERSCAN_ON =
    *  0.06), and the plan carries the fill sources the renderer pulls those pixels from. false/undefined = off */
   fill?: boolean | { overscan?: number; params?: Partial<FillParams> };
+  /** gyro health: plan from the attitude with its false gyro bursts repaired (gyrohealth.ts; analysis worker) */
+  gyroRepair?: boolean;
   /** vision second pass ("Max smoothness"): the analysis worker builds the plan from the camera path corrected by
    *  the vision fold (vision/fold.ts) when one is ready for the clip; buildPlan itself ignores it */
   vision?: boolean;
@@ -217,7 +219,7 @@ function gravityPerFrame(tel: Telemetry, ser: OrientationSeries): Float64Array |
 // ================================================================================================= output geometry
 
 const ASPECTS: Record<Exclude<AspectChoice, 'source'>, [number, number]> = {
-  '16:9': [16, 9], '4:3': [4, 3], '1:1': [1, 1], '9:16': [9, 16],
+  '16:9': [16, 9], '4:3': [4, 3], '1:1': [1, 1], '4:5': [4, 5], '9:16': [9, 16],
 };
 /** short side (px) of the 'NNNNp' presets; '2.7k' is a LONG side */
 const SHORT_SIDE: Record<string, number> = { '1440p': 1440, '1080p': 1080, '720p': 720 };

@@ -20,6 +20,10 @@ export interface TelemetrySummary {
   lensModel: string;
   warnings: string[];
   medianExposureS: number;
+  /** a gravity-referenced attitude is present (horizon lock possible) */
+  gravity?: boolean;
+  /** gyro health check (O4 Pro / O4 false bursts; gyrohealth.ts) */
+  gyroHealth?: import('../gyrohealth').GyroHealthReport;
 }
 
 export interface PlanSummary {
@@ -32,6 +36,8 @@ export interface PlanSummary {
   outFx: number;
   /** approximate horizontal field of view of the output, degrees */
   hfovDeg: number;
+  /** horizon lock v2: where it was available, how much of the needed leveling the crop allowed, median |roll| (deg) */
+  horizon?: { fracAvailable: number; fracFullLevel: number | null; finalAbsRollP50: number | null; stage1AbsRollP50: number | null };
 }
 
 // ── analysis worker ──

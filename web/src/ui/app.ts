@@ -11,7 +11,7 @@ import { getOpfsExport } from '../io/mux';
 import { bitratePresets, CODEC_LABEL, type CodecOption, type OutCodec, type QualityPreset } from '../io/encode';
 import { outputGeometry } from '../plan';
 import { normalizeFps, SAME_RATE_TOL } from '../retime';
-import { CUSTOM_FPS, CUSTOM_W, doneAudioNote, evenClamp, exportTiming, fpsClamp, readNumberField, slowmoLabel, type TimingState } from './exportopts';
+import { CUSTOM_FPS, CUSTOM_W, doneAudioNote, evenClamp, exportFileName, exportTiming, fpsClamp, readNumberField, slowmoLabel, uniqueName, type TimingState } from './exportopts';
 import { detectCaps, verdict, type Caps } from './caps';
 import { aspectLabel, fmtBytes, fmtDuration, fmtEta, fmtFps, fmtRate, fmtShutter, fmtTime } from './format';
 import { fillDefaultFor, gyroHealthNotes, timingFact, visionDefaultFor } from './health';
@@ -38,7 +38,7 @@ interface ExportPrefs {
 const PREFS_KEY = 'stillpoint.export.v1';
 const DEFAULT_PREFS: ExportPrefs = { size: 'source', customW: 1600, aspect: 'source', fps: 'source', customFps: 48, timing: 'realtime', blur: false, quality: 'high', codec: 'hevc' };
 const SIZE_KEYS: SizeKey[] = ['source', '2.7k', '1440p', '1080p', '720p', 'custom'];
-const ASPECT_KEYS: AspectChoice[] = ['source', '16:9', '4:3', '1:1', '9:16'];
+const ASPECT_KEYS: AspectChoice[] = ['source', '16:9', '4:3', '1:1', '4:5', '9:16'];
 const FPS_KEYS: FpsKey[] = ['source', '60', '59.94', '50', '30', '29.97', '25', '24', '23.976', 'custom'];
 
 function loadPrefs(): ExportPrefs {
@@ -63,7 +63,7 @@ function savePrefs(p: ExportPrefs) {
   try { localStorage.setItem(PREFS_KEY, JSON.stringify(p)); } catch { /* storage blocked: not remembered */ }
 }
 const evenFloor = (x: number) => Math.max(2, 2 * Math.floor(x / 2));
-const ASPECT_NAME: Record<AspectChoice, string> = { source: 'source', '16:9': '16:9', '4:3': '4:3', '1:1': '1:1', '9:16': '9:16' };
+const ASPECT_NAME: Record<AspectChoice, string> = { source: 'source', '16:9': '16:9', '4:3': '4:3', '1:1': '1:1', '4:5': '4:5', '9:16': '9:16' };
 
 interface ClipState {
   file: File;
@@ -97,6 +97,9 @@ interface ClipState {
   /** vision second pass ("Max smoothness"): idle -> running (engine measures) -> folding (analysis) -> done | failed */
   vision: VisionState;
 }
+
+type BatchState = 'waiting' | 'opening' | 'preparing' | 'exporting' | 'done' | 'failed' | 'skipped' | 'cancelled';
+interface BatchItem { file: File; state: BatchState; note?: string; out?: string }
 
 interface VisionState {
   state: 'idle' | 'running' | 'folding' | 'done' | 'failed';
@@ -143,6 +146,10 @@ export interface DebugHook {
   refiled?: number;
   /** vision second pass state of the open clip */
   vision?: VisionState;
+  /** gyro health check of the open clip, and whether its repair is on */
+  gyroHealth?: { status: string; nBursts: number; repair: boolean };
+  /** batch queue (several clips dropped / picked at once) */
+  batch?: { running: boolean; items: Array<{ name: string; state: BatchState; note?: string; out?: string }> } | null;
   /** colour LUT loaded / applied to exports / shown in the viewer */
   lut?: { name: string; title: string; size: number; on: boolean; preview: boolean } | null;
 }
@@ -189,6 +196,8 @@ export class App {
   private lutOn = true;
   private lutPreview = true;
   private lutError: string | null = null;
+  /** batch queue: several clips picked / dropped at once, exported one after another with the same settings */
+  private batch: { items: BatchItem[]; running: boolean; cancel: boolean; dir: FileSystemDirectoryHandle | null; names: Set<string> } | null = null;
   readonly debug: DebugHook = { view: 'boot', planReady: false, exportState: 'idle', events: [] };
 
   async start() {
@@ -300,6 +309,7 @@ export class App {
         const p: Plan = m.plan;
         this.postEngine({ type: 'plan', plan: p, id: m.id }, [p.rowMats.buffer as ArrayBuffer]);
         this.setPlanState(`≈${Math.round(m.summary.hfovDeg)}° wide${this.prefs.aspect !== 'source' ? ` · ${this.prefs.aspect}` : ''}`, false);
+        this.renderHorizon();
         this.renderExportOptions();
         this.probeEncoder(true);
         break;
@@ -446,7 +456,7 @@ export class App {
         const c = this.clip; if (!c) return;
         if (m.id > c.planId) return;
         c.appliedPlanId = Math.max(c.appliedPlanId, m.id);
-        if (m.id === c.planId) { this.debug.planReady = true; this.status(null); $('viewer').classList.remove('no-split'); }
+        if (m.id === c.planId) { this.debug.planReady = true; this.status(null); $('viewer').classList.remove('no-split'); this.renderHorizon(); }
         this.renderExportOptions();
         // once the first path is on screen: check the clip's picture <-> gyro timing in the background (?sp_timecal=off)
         if (!c.timecalAsked && c.tel && !c.tel.eisBaked && c.tel.hasHighrate && new URLSearchParams(location.search).get('sp_timecal') !== 'off') {
@@ -570,7 +580,7 @@ export class App {
 
   private bindLanding() {
     const input = $('file-input') as HTMLInputElement;
-    input.addEventListener('change', () => { const f = input.files?.[0]; if (f) this.openFile(f); input.value = ''; });
+    input.addEventListener('change', () => { const fs = Array.from(input.files ?? []); input.value = ''; this.openFiles(fs); });
     // drag & drop anywhere
     let depth = 0;
     const veil = $('drag-veil');
@@ -583,8 +593,7 @@ export class App {
       e.preventDefault(); depth = 0; document.body.classList.remove('dragging'); veil.hidden = true;
       if (this.exporting) { this.toast('Finish or cancel the current export first.'); return; }
       if (this.caps && !verdict(this.caps).ok) return;
-      const f = e.dataTransfer!.files[0];
-      if (f) this.openFile(f);
+      this.openFiles(Array.from(e.dataTransfer!.files));
     });
     const another = () => { if (this.exporting) { this.toast('Finish or cancel the current export first.'); return; } input.click(); };
     $('btn-open-another').addEventListener('click', another);
@@ -592,6 +601,17 @@ export class App {
   }
 
   // ───────────────────────── open a clip ─────────────────────────
+
+  /** One file: open it. Several: a batch queue (the first opens to set up on), exported in turn with "Stabilize all". */
+  openFiles(files: File[]) {
+    const vids = files.filter(f => /\.(mp4|mov|m4v)$/i.test(f.name) || /^video\//.test(f.type));
+    if (files.length && !vids.length) { this.toast(`“${files[0].name}” doesn’t look like a video file.`); return; }
+    if (vids.length <= 1) { if (vids[0]) { if (!this.batch?.running) this.setBatch(null); this.openFile(vids[0]); } return; }
+    if (this.batch?.running) { this.toast('A batch is running — cancel it first.'); return; }
+    vids.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    this.setBatch(vids);
+    this.openFile(vids[0]);
+  }
 
   openFile(file: File) {
     if (!/\.(mp4|mov|m4v)$/i.test(file.name) && !/^video\//.test(file.type)) {
@@ -623,6 +643,7 @@ export class App {
     this.setView('work');
     this.status('Opening…', 0);
     this.postAnalysis({ type: 'analyze', gen: ++this.gen, file });
+    this.renderBatch();
   }
 
   private requestPlan(immediate = false) {
@@ -718,22 +739,49 @@ export class App {
     // stabilization controls
     const smooth = $('in-smooth') as HTMLInputElement, fov = $('in-fov') as HTMLInputElement, hz = $('in-horizon') as HTMLInputElement;
     const fillEl = $('in-fill') as HTMLInputElement, visEl = $('in-vision') as HTMLInputElement;
+    const hs = $('in-hstrength') as HTMLInputElement, hl = $('in-hlimit') as HTMLInputElement;
+    const repairEl = $('in-repair') as HTMLInputElement;
     const fill = (el: HTMLInputElement) => el.style.setProperty('--fill', `${((+el.value - +el.min) / (+el.max - +el.min)) * 100}%`);
     const sync = () => {
-      this.params = { smoothness: +smooth.value, footprint: +fov.value, horizonLock: hz.checked, fill: fillEl.checked, vision: visEl.checked };
+      this.params = { smoothness: +smooth.value, footprint: +fov.value, horizonLock: hz.checked, horizonStrength: +hs.value,
+        rollLimitDeg: +hl.value, fill: fillEl.checked, vision: visEl.checked, gyroRepair: repairEl.checked };
       $('out-smooth').textContent = (+smooth.value).toFixed(2);
       $('out-fov').textContent = `${Math.round(+fov.value * 100)}% of sensor`;
-      fill(smooth); fill(fov);
+      $('out-hstrength').textContent = `${Math.round(+hs.value * 100)}%`;
+      $('out-hlimit').textContent = +hl.value === 0 ? '0° · fully level' : `±${hl.value}° kept`;
+      $('horizon-controls').hidden = !hz.checked;
+      fill(smooth); fill(fov); fill(hs); fill(hl);
+      this.renderHorizon();
     };
     sync();
-    for (const el of [smooth, fov]) el.addEventListener('input', () => { sync(); this.requestPlan(); });
+    for (const el of [smooth, fov, hs, hl]) el.addEventListener('input', () => { sync(); this.requestPlan(); });
     hz.addEventListener('change', () => { sync(); this.requestPlan(true); });
     fillEl.addEventListener('change', () => { this.fillTouched = true; sync(); this.requestPlan(true); });
+    repairEl.addEventListener('change', () => {
+      sync();
+      // a vision pass measured against the other attitude no longer applies: run it again on the new plan
+      const v = this.clip?.vision;
+      if (v && v.state === 'running') this.postEngine({ type: 'vision-cancel' });
+      if (v && v.state !== 'idle' && this.clip) this.clip.vision = { state: 'idle', id: v.id };
+      this.renderVision();
+      this.renderFacts();
+      this.requestPlan(true);
+    });
     visEl.addEventListener('change', () => { this.visionTouched = true; sync(); this.visionToggled(); });
     this.syncParams = sync;
 
     this.bindExportOptions();
     this.bindLut();
+    $('btn-batch-run').addEventListener('click', () => void this.runBatch());
+    $('btn-batch-cancel').addEventListener('click', () => this.cancelBatch());
+    $('btn-batch-clear').addEventListener('click', () => { if (!this.batch?.running) this.setBatch(null); });
+    $('batch-list').addEventListener('click', e => {
+      const li = (e.target as HTMLElement).closest<HTMLElement>('li[data-i]');
+      const b = this.batch;
+      if (!li || !b || b.running || this.exporting) return;
+      const it = b.items[+li.dataset.i!];
+      if (it && it.file !== this.clip?.file) this.openFile(it.file);
+    });
 
     $('btn-export').addEventListener('click', () => void this.startExport());
     $('btn-cancel').addEventListener('click', () => this.postEngine({ type: 'cancel' }));
@@ -827,6 +875,39 @@ export class App {
     if (v && (v.state !== 'running' && v.state !== 'folding') && $('viewer-status-text').textContent?.startsWith('Max smoothness')) this.status(null);
     sub.textContent = subText;
     note.innerHTML = noteHtml;
+  }
+
+  /** "Repair gyro bursts": shown only when the gyro health check found false bursts in this clip. */
+  private renderRepair() {
+    const gh = this.clip?.tel?.gyroHealth;
+    $('row-repair').hidden = !gh?.nBursts;
+    if (gh?.nBursts) $('repair-sub').textContent = `${gh.nBursts} false rotation burst${gh.nBursts > 1 ? 's' : ''} found (${gh.falseRotationDegTotal.toFixed(1)}° in total) — a known O4 Pro gyro fault`;
+    this.debug.gyroHealth = gh ? { status: gh.status, nBursts: gh.nBursts, repair: !!this.params.gyroRepair } : undefined;
+  }
+
+  /** Level horizon: the per-camera caveat (O4 Pro) and what the lock did on the current plan. */
+  private renderHorizon() {
+    const c = this.clip;
+    const on = !!this.params.horizonLock;
+    const note = $('horizon-note');
+    const cam = c?.tel?.camera ?? '';
+    const noGravity = !!c?.tel && c.tel.gravity === false;
+    let text = '', warn = false;
+    // engine knowledge (app_bridge CAMERA_OPTION_NOTES): the O4 Pro's gravity estimate is off in turns
+    if (/O4 Pro|O4 Air Unit|O4 Lite/.test(cam)) { text = 'Not reliable on the O4 Pro yet: its gravity estimate is 6–10° off in turns.'; warn = true; }
+    if (noGravity) { text = 'This clip has no gravity data, so the horizon can’t be levelled.'; warn = true; }
+    const h = c?.plan?.horizon;
+    let sub = 'Hold the horizon flat through rolls';
+    if (on && h && !this.replanning()) {
+      const parts = [`level on ${Math.round(h.fracAvailable * 100)}% of the clip`];
+      if (h.fracFullLevel !== null && h.fracFullLevel < 0.95) parts.push(`fully levelled on ${Math.round(h.fracFullLevel * 100)}% (the crop limits the rest)`);
+      sub = parts.join(' · ');
+      sub = sub[0].toUpperCase() + sub.slice(1);
+    }
+    $('horizon-sub').textContent = sub;
+    note.hidden = !on || !text;
+    note.textContent = text;
+    note.classList.toggle('is-warn', warn);
   }
 
   private status(text: string | null, f?: number) {
@@ -1069,6 +1150,8 @@ export class App {
       rows.push(['Lens', t.lensModel === 'kb4' ? 'Fisheye (KB4)' : 'Rectilinear']);
       const tf = timingFact(c.timecal, !!c.timecalAsked);
       if (tf) rows.push(['Timing', tf]);
+      const gh = t.gyroHealth;
+      if (gh?.checked) rows.push(['Gyro health', gh.nBursts ? `${gh.nBursts} false burst${gh.nBursts > 1 ? 's' : ''} · ${gh.falseRotationDegTotal.toFixed(1)}° (largest ${gh.maxBurstDeg.toFixed(1)}°)${this.params.gyroRepair ? ' · repaired' : ''}` : 'Checked · no false bursts']);
     }
     $('facts').innerHTML = rows.map(([k, val]) => `<dt>${esc(k)}</dt><dd title="${esc(val)}">${esc(val)}</dd>`).join('');
 
@@ -1080,12 +1163,20 @@ export class App {
     if (t?.eisBaked) w.push('<li class="is-bad">This clip was recorded with in-camera stabilization (RockSteady / HorizonSteady) on. Its gyro no longer matches the picture, so it can’t be stabilized. Record with EIS off.</li>');
     else if (t && !t.hasHighrate && t.imuRate > 0) w.push('<li>Only per-frame attitude is stored in this clip (no high-rate gyro), so fast vibration and rolling-shutter jello can’t be fully removed. For the best result record 4:3 with EIS off.</li>');
     if (t && !t.eisBaked) for (const n of gyroHealthNotes(t.warnings)) w.push(`<li${n.level === 'warn' ? '' : ' class="is-info"'}>${esc(n.text)}</li>`);
+    const gh = t && !t.eisBaked ? t.gyroHealth : undefined;
+    if (gh?.nBursts) {
+      w.push(this.params.gyroRepair
+        ? `<li class="is-info">${esc(gh.message)} They are removed before stabilizing.</li>`
+        : `<li>${esc(gh.message)} Turn on <strong>Repair gyro bursts</strong> under Stabilization to remove them.</li>`);
+    }
     // engine diagnostics are informational: they live in the collapsible clip details, not the top of the panel
     const diag = [...(t?.warnings ?? []), ...(c.telError ? [`Telemetry: ${c.telError}`] : [])];
     $('clip-notes').innerHTML = diag.map(x => `<li>${esc(x)}</li>`).join('');
     $('clip-notes').hidden = !diag.length;
     const noStab = !!c.telError || !!t?.eisBaked;
-    for (const id of ['in-smooth', 'in-fov', 'in-horizon', 'in-fill', 'in-vision']) ($(id) as HTMLInputElement).disabled = noStab || this.exporting;
+    for (const id of ['in-smooth', 'in-fov', 'in-horizon', 'in-hstrength', 'in-hlimit', 'in-repair', 'in-fill', 'in-vision']) ($(id) as HTMLInputElement).disabled = noStab || this.exporting;
+    this.renderRepair();
+    this.renderHorizon();
     $('warnings').innerHTML = w.join('');
     $('card-notes').hidden = w.length === 0;
     $('clip-summary').textContent = t ? t.camera : '';
@@ -1410,14 +1501,13 @@ export class App {
   private updateExportButton() {
     const c = this.clip;
     const vBusy = !!c && this.visionBusy();
-    const ok = !!c && !this.exporting && !!c.plan && c.appliedPlanId === c.planId && !!c.encoder?.codec && !c.tel?.eisBaked && !c.telError && !c.decodeError && !!c.decoder
-      && !!this.outGeo() && this.outFps() > 0 && !vBusy;
+    const ok = this.exportReady() && !this.batch?.running;
     ($('btn-export') as HTMLButtonElement).disabled = !ok;
     $('btn-export-label').textContent = vBusy ? 'Analysing for max smoothness…' : this.replanning() ? 'Re-planning…' : this.sinkKind() === 'fsa' ? 'Stabilize & save…' : 'Stabilize';
   }
 
   private lockControls(lock: boolean) {
-    for (const id of ['in-smooth', 'in-fov', 'in-horizon', 'in-fill', 'in-vision', 'btn-play', 'sel-fps', 'in-custom-w', 'in-custom-fps', 'in-blur',
+    for (const id of ['in-smooth', 'in-fov', 'in-horizon', 'in-hstrength', 'in-hlimit', 'in-repair', 'in-fill', 'in-vision', 'btn-play', 'sel-fps', 'in-custom-w', 'in-custom-fps', 'in-blur',
       'btn-lut', 'btn-lut-clear', 'in-lut-on', 'in-lut-preview']) ($(id) as HTMLInputElement).disabled = lock;
     if (!lock && (this.clip?.decodeError || !this.clip?.frames)) ($('btn-play') as HTMLButtonElement).disabled = true;
     for (const b of Array.from(document.querySelectorAll<HTMLButtonElement>('#card-export .seg button'))) b.disabled = lock;
@@ -1440,6 +1530,136 @@ export class App {
     $('tl-head').style.left = `${(c.pres / (c.frames - 1)) * 100}%`;
     const t = c.pts ? c.pts[c.pres] - c.pts[0] : c.pres / (c.fps || 30);
     $('time').innerHTML = `${fmtTime(t)} <span>/ ${fmtTime(c.duration, c.duration < 60)}</span>`;
+  }
+
+  // ───────────────────────── batch queue ─────────────────────────
+
+  private setBatch(files: File[] | null) {
+    this.batch = files && files.length > 1
+      ? { items: files.map(file => ({ file, state: 'waiting' as BatchState })), running: false, cancel: false, dir: null, names: new Set() }
+      : null;
+    this.renderBatch();
+  }
+
+  /** Can the current clip be exported right now (what the Stabilize button checks)? */
+  private exportReady(): boolean {
+    const c = this.clip;
+    return !!c && !this.exporting && !!c.plan && c.appliedPlanId === c.planId && !!c.encoder?.codec && !c.tel?.eisBaked && !c.telError
+      && !c.decodeError && !!c.decoder && !!this.outGeo() && this.outFps() > 0 && !this.visionBusy();
+  }
+
+  /** Why the current clip can't be stabilized at all (null = it can, or it is not known yet). */
+  private clipBlocker(): string | null {
+    const c = this.clip;
+    if (!c) return 'not open';
+    if (c.decodeError) return 'can’t be decoded on this computer';
+    if (c.telError) return 'no gyro data';
+    if (c.tel?.eisBaked) return 'in-camera EIS was on';
+    if (this.debug.error && this.debug.exportState !== 'running') return this.debug.error;
+    return null;
+  }
+
+  private async until(pred: () => boolean, timeoutMs: number): Promise<boolean> {
+    const t0 = performance.now();
+    while (!pred()) {
+      if (this.batch?.cancel || performance.now() - t0 > timeoutMs) return false;
+      await new Promise(r => setTimeout(r, 250));
+    }
+    return true;
+  }
+
+  /** Export every clip of the batch in turn (whole clips, the current stabilization and export settings). */
+  async runBatch() {
+    const b = this.batch;
+    if (!b || b.running || this.exporting) return;
+    // one folder for every output when the browser streams to disk (else each finished file downloads)
+    b.dir = null;
+    if (this.sinkKind() === 'fsa' && this.forcedSink !== 'fsa-test') {
+      try { b.dir = await (window as any).showDirectoryPicker({ id: 'stillpoint-batch', mode: 'readwrite' }); }
+      catch (e) { if ((e as DOMException).name === 'AbortError') return; this.toast('Couldn’t open the folder picker — the files will download instead.'); }
+    }
+    b.running = true; b.cancel = false; b.names.clear();
+    for (const it of b.items) if (it.state !== 'done' && it.state !== 'skipped') { it.state = 'waiting'; it.note = undefined; }
+    this.log(`batch start ${b.items.length} clips`);
+    try { this.wakeLock = await (navigator as any).wakeLock?.request('screen') ?? null; } catch { this.wakeLock = null; }
+    this.renderBatch();
+    for (const it of b.items) {
+      if (b.cancel) break;
+      if (it.state === 'done' || it.state === 'skipped') continue;
+      it.state = 'opening'; this.renderBatch();
+      if (this.clip?.file !== it.file || this.clipBlocker()) {
+        this.showCard('export');
+        this.openFile(it.file);
+      }
+      // wait for gyro + plan (+ the vision pass when it is on) and the encoder
+      it.state = 'preparing'; this.renderBatch();
+      const ready = await this.until(() => this.exportReady() || !!this.clipBlocker(), 3 * 3600e3);
+      if (b.cancel) { it.state = 'cancelled'; break; }
+      const why = this.clipBlocker();
+      if (!ready || why) {
+        it.state = why && /gyro|EIS|decoded/.test(why) ? 'skipped' : 'failed';
+        it.note = why ?? 'timed out preparing';
+        this.log(`batch ${it.file.name} ${it.state}: ${it.note}`);
+        this.debug.error = undefined;
+        this.renderBatch();
+        continue;
+      }
+      it.state = 'exporting'; this.renderBatch();
+      const started = await this.startExport(b.dir);
+      if (!started) { it.state = 'failed'; it.note = this.debug.error ?? 'export did not start'; this.debug.error = undefined; this.renderBatch(); continue; }
+      await this.until(() => this.debug.exportState !== 'running', 24 * 3600e3);
+      if (b.cancel && this.exporting) { this.postEngine({ type: 'cancel' }); await this.until(() => !this.exporting, 60e3); }
+      const st = this.debug.exportState;
+      if (st === 'done') { it.state = 'done'; it.out = this.debug.result?.name; it.note = this.debug.result ? fmtBytes(this.debug.result.bytes) : undefined; }
+      else if (b.cancel || st === 'idle') { it.state = 'cancelled'; }
+      else { it.state = 'failed'; it.note = this.debug.error; this.debug.error = undefined; }
+      this.log(`batch ${it.file.name} ${it.state}${it.out ? ' -> ' + it.out : ''}`);
+      this.renderBatch();
+    }
+    for (const it of b.items) if (it.state === 'waiting' || it.state === 'opening' || it.state === 'preparing') it.state = 'cancelled';
+    b.running = false;
+    this.releaseWakeLock();
+    const done = b.items.filter(i => i.state === 'done').length;
+    this.log(`batch end ${done}/${b.items.length} done`);
+    this.toast(b.cancel ? `Batch stopped — ${done} of ${b.items.length} exported.` : `Batch finished — ${done} of ${b.items.length} exported.`);
+    this.renderBatch();
+  }
+
+  private cancelBatch() {
+    const b = this.batch;
+    if (!b?.running) return;
+    b.cancel = true;
+    if (this.exporting) this.postEngine({ type: 'cancel' });
+    this.renderBatch();
+  }
+
+  private renderBatch() {
+    const b = this.batch;
+    const card = $('card-batch');
+    card.hidden = !b;
+    this.debug.batch = b ? { running: b.running, items: b.items.map(i => ({ name: i.file.name, state: i.state, note: i.note, out: i.out })) } : null;
+    if (!b) return;
+    const label: Record<BatchState, string> = { waiting: 'Waiting', opening: 'Opening…', preparing: 'Analysing…', exporting: 'Exporting…',
+      done: 'Done', failed: 'Failed', skipped: 'Skipped', cancelled: 'Cancelled' };
+    $('batch-list').innerHTML = b.items.map((it, i) => {
+      const cur = it.file === this.clip?.file;
+      const note = it.note ? ` · ${it.note}` : '';
+      return `<li data-i="${i}" data-state="${it.state}" class="${cur ? 'is-current' : ''}" title="${esc(it.file.name)}${b.running ? '' : ' — click to open'}">`
+        + `<i></i><span class="batch-name">${esc(it.file.name)}</span><span class="batch-state">${esc(label[it.state] + note)}</span></li>`;
+    }).join('');
+    const done = b.items.filter(i => i.state === 'done').length;
+    const size = b.items.reduce((s, i) => s + i.file.size, 0);
+    $('batch-summary').textContent = b.running ? `${done} of ${b.items.length} done` : `${b.items.length} clips · ${fmtBytes(size)}`;
+    const run = $('btn-batch-run') as HTMLButtonElement;
+    run.hidden = b.running;
+    const left = b.items.filter(i => i.state !== 'done' && i.state !== 'skipped').length;
+    run.disabled = this.exporting || !left;
+    run.textContent = left === b.items.length ? `Stabilize all ${b.items.length} clips` : left ? `Stabilize the other ${left}` : 'All exported';
+    $('btn-batch-cancel').hidden = !b.running;
+    $('btn-batch-clear').hidden = b.running;
+    $('batch-note').textContent = b.running
+      ? (b.dir ? `Saving into “${b.dir.name}”. Keep this tab open.` : 'Each finished clip downloads. Keep this tab open.')
+      : 'Set up the stabilization and export on this clip — every clip is exported whole with the same settings.';
   }
 
   // ───────────────────────── colour LUT ─────────────────────────
@@ -1560,36 +1780,55 @@ export class App {
   }
 
   private outName(): string {
-    const base = this.clip!.file.name.replace(/\.[^.]+$/, '');
-    return `${base}_stillpoint.mp4`;
+    const g = this.outGeo(), ts = this.timing();
+    return exportFileName(this.clip!.file.name, {
+      resized: this.prefs.size !== 'source' || this.prefs.aspect !== 'source', width: g?.outW, height: g?.outH,
+      outFps: this.fpsChoice() === 'source' ? undefined : this.outFps(), srcFps: this.srcFps(), slowmo: ts.timing === 'slowmo',
+      lut: !!this.lut && this.lutOn,
+    });
   }
 
-  private async startExport() {
+  /** Start the export of the current clip. `into`: a folder to write to without asking (batch). Returns whether it started. */
+  private async startExport(into?: FileSystemDirectoryHandle | null): Promise<boolean> {
     const c = this.clip;
-    if (!c || this.exporting || !c.plan) return;
+    if (!c || this.exporting || !c.plan) return false;
     this.pause();
     const kind = this.sinkKind();
     let handle: FileSystemFileHandle | undefined;
-    if (this.forcedSink === 'fsa-test') {
-      handle = await (await navigator.storage.getDirectory()).getFileHandle(this.outName(), { create: true });
+    let name = this.outName();
+    if (this.batch?.running) { name = uniqueName(name, this.batch.names); this.batch.names.add(name); }
+    if (into) {
+      try {
+        // never overwrite a file already in the folder: "x 2.mp4", …
+        const have: string[] = [];
+        // @ts-expect-error async iterator on FileSystemDirectoryHandle
+        for await (const [n] of into.entries()) have.push(n);
+        name = uniqueName(name, have);
+        handle = await into.getFileHandle(name, { create: true });
+      } catch (e) {
+        this.fail(`Couldn’t create ${name} in the chosen folder: ${(e as Error).message}`);
+        return false;
+      }
+    } else if (this.forcedSink === 'fsa-test') {
+      handle = await (await navigator.storage.getDirectory()).getFileHandle(name, { create: true });
     } else if (kind === 'fsa') {
       try {
-        handle = await (window as any).showSaveFilePicker({ suggestedName: this.outName(), types: [{ description: 'MP4 video', accept: { 'video/mp4': ['.mp4'] } }] });
+        handle = await (window as any).showSaveFilePicker({ suggestedName: name, types: [{ description: 'MP4 video', accept: { 'video/mp4': ['.mp4'] } }] });
       } catch (e) {
-        if ((e as DOMException).name === 'AbortError') return; // user closed the dialog
+        if ((e as DOMException).name === 'AbortError') return false; // user closed the dialog
         this.toast('Couldn’t open the save dialog — the file will download instead.');
       }
     }
     const est = (this.bitrate() * this.outLength().seconds) / 8;
-    const sink = handle ? { kind: 'fsa' as const, name: handle.name, handle } : { kind: (kind === 'fsa' ? (this.caps?.opfs ? 'opfs' : 'memory') : kind) as SinkKind, name: this.outName() };
-    if (sink.kind === 'memory' && est > 2e9 && !confirm(`This export will be about ${fmtBytes(est)}, which has to fit in memory in this browser. Continue?`)) return;
+    const sink = handle ? { kind: 'fsa' as const, name: handle.name, handle } : { kind: (kind === 'fsa' ? (this.caps?.opfs ? 'opfs' : 'memory') : kind) as SinkKind, name };
+    if (sink.kind === 'memory' && est > 2e9 && !this.batch?.running && !confirm(`This export will be about ${fmtBytes(est)}, which has to fit in memory in this browser. Continue?`)) return false;
     if (sink.kind === 'opfs') {
       // the file is written to browser storage first, then copied to Downloads: check there is room for it
       try {
         const { quota = Infinity, usage = 0 } = await navigator.storage.estimate();
         if (quota - usage < est * 1.1) {
           this.fail(`Not enough free space for this export: it needs about ${fmtBytes(est * 1.1)} of browser storage and ${fmtBytes(quota - usage)} is available. Free up disk space, choose a lower quality, or export a shorter range.`);
-          return;
+          return false;
         }
       } catch { /* estimate unavailable: go ahead */ }
     }
@@ -1611,6 +1850,7 @@ export class App {
     this.debug.exportSettings = { ...settings, sink: { kind: sink.kind, name: sink.name } };
     this.log(`export settings ${JSON.stringify(settings.output)} ${Math.round(settings.bitrate / 1e6)} Mb/s ${settings.prefer}`);
     this.postEngine({ type: 'export', settings });
+    return true;
   }
 
   private renderProgress(p: RenderProgress) {

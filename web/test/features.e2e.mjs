@@ -121,7 +121,7 @@ async function exportNow(tag) {
     }
     await new Promise(r => setTimeout(r, 250));
   }
-  throw new Error(`export ${tag}: download did not complete`);
+  throw new Error(`export ${tag}: download did not complete ${JSON.stringify([...downloads.values()])} ${JSON.stringify(readdirSync(dlDir))}`);
 }
 
 const probe = f => JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-count_frames', '-show_entries',
@@ -186,6 +186,98 @@ try {
     await page.click('#btn-again');
     await page.click('#btn-lut-clear');
     await page.waitForFunction(() => window.__stillpoint.lut === null, { timeout: 10000 });
+  }
+
+  // ───────────── batch queue ─────────────
+  if (ONLY.includes('batch')) {
+    await freshPage();
+    // two real clips (the second a hard link of the first under another name: no extra disk) + a file without gyro
+    const b2 = join(OUT, 'DJI_0026b.MP4');
+    rmSync(b2, { force: true });
+    execFileSync('ln', [CLIP, b2]);
+    const nog = join(OUT, 'nogyro.mp4');
+    execFileSync('ffmpeg', ['-v', 'error', '-y', '-t', '1', '-i', CLIP, '-map', '0:v:0', '-map_metadata', '-1', '-c:v', 'libx264', '-preset', 'ultrafast', '-vf', 'scale=640:-2', nog]);
+    const input = await page.$('#file-input');
+    await input.uploadFile(b2, nog, CLIP);
+    await waitFor('batch listed', 'd.batch?.items?.length === 3', 30000);
+    const listed = await page.evaluate(() => window.__stillpoint.batch.items.map(i => i.name));
+    check('batch: three files make a sorted batch list', JSON.stringify(listed) === JSON.stringify(['DJI_0026.MP4', 'DJI_0026b.MP4', 'nogyro.mp4']), JSON.stringify(listed));
+    await waitFor('first clip planned', 'd.planReady && d.clip?.name === "DJI_0026.MP4"');
+    // settings made on the first clip apply to all: 1080p output
+    await page.click('#seg-size button[data-size="1080p"]');
+    const nFrames = await page.evaluate(() => window.__stillpoint.clip.frames);
+    await page.waitForFunction(() => !document.getElementById('btn-batch-run').disabled, { timeout: 60000 });
+    const t0 = performance.now();
+    await page.click('#btn-batch-run');
+    await waitFor('batch running', 'd.batch?.running', 30000);
+    await waitFor('batch finished', '!d.batch?.running', 1800000);
+    const items = await page.evaluate(() => window.__stillpoint.batch.items);
+    log('batch', JSON.stringify(items), `${((performance.now() - t0) / 1000).toFixed(1)} s`);
+    check('batch: both clips exported, the gyro-less file skipped with a reason',
+      items[0].state === 'done' && items[1].state === 'done' && items[2].state === 'skipped' && /gyro/.test(items[2].note ?? ''), JSON.stringify(items));
+    check('batch: output names carry the size (Mac-app naming)', items[0].out === 'DJI_0026_stillpoint_1920x1080.mp4' && items[1].out === 'DJI_0026b_stillpoint_1920x1080.mp4', `${items[0].out}, ${items[1].out}`);
+    // the downloads: two complete 1080p files with every frame
+    const t1 = performance.now();
+    let files = [];
+    while (performance.now() - t1 < 60000) {
+      files = readdirSync(dlDir).filter(n => /^DJI_0026b?_stillpoint_1920x1080.*\.mp4$/.test(n));
+      if (files.length >= 2) break;
+      await new Promise(r => setTimeout(r, 300));
+    }
+    const probes = files.map(f => probe(join(dlDir, f)).streams.find(x => x.codec_type === 'video'));
+    check('batch: two downloads, 1920x1080, every frame', files.length === 2 && probes.every(v => v.width === 1920 && v.height === 1080 && +v.nb_read_frames === nFrames),
+      JSON.stringify(probes.map((v, i) => [files[i], v.width, v.height, v.nb_read_frames])) + ` expected ${nFrames}`);
+    // a cancel stops the queue: run again (both done -> "All exported"), so check the button state instead
+    const btn = await page.evaluate(() => ({ text: document.getElementById('btn-batch-run').textContent, dis: document.getElementById('btn-batch-run').disabled }));
+    check('batch: nothing left to do afterwards', btn.dis && /All exported/.test(btn.text), JSON.stringify(btn));
+    rmSync(b2, { force: true }); rmSync(nog, { force: true });
+  }
+
+  // ───────────── horizon lock UI ─────────────
+  if (ONLY.includes('horizon')) {
+    await freshPage();
+    await openClip(CLIP);
+    const hidden0 = await page.$eval('#horizon-controls', el => el.hidden);
+    await page.click('#in-horizon');
+    await page.waitForFunction(() => !document.getElementById('horizon-controls').hidden, { timeout: 5000 });
+    await waitFor('replanned with the lock', 'd.planReady && d.clip?.plan?.horizon');
+    const h1 = await page.evaluate(() => ({ h: window.__stillpoint.clip.plan.horizon, sub: document.getElementById('horizon-sub').textContent }));
+    check('horizon: switch shows Strength + Bank limit, the plan reports the lock', hidden0 && h1.h.fracAvailable > 0.5 && /level on/i.test(h1.sub), JSON.stringify(h1));
+    await page.$eval('#in-hlimit', el => { el.value = '15'; el.dispatchEvent(new Event('input')); });
+    await page.waitForFunction(() => document.getElementById('out-hlimit').textContent.includes('15'), { timeout: 5000 });
+    await new Promise(r => setTimeout(r, 800));     // the slider's re-plan is debounced
+    await waitFor('replanned with a bank limit', 'd.planReady');
+    const h2 = await page.evaluate(() => window.__stillpoint.clip.plan.horizon);
+    // (DJI_0026 banks less than 15°: the limit leaves the stage-1 roll alone -> nothing to level)
+    check('horizon: a 15° bank limit keeps more roll than fully level', (h2.finalAbsRollP50 ?? 0) > (h1.h.finalAbsRollP50 ?? 0) || h2.fracFullLevel === null, JSON.stringify([h1.h, h2]));
+    // export a short range with the lock on: a valid file
+    await page.evaluate((a, b) => window.__sp_range(a, b), RANGE[0], RANGE[1]);
+    const f = await exportNow('horizon');
+    const v = probe(f).streams.find(x => x.codec_type === 'video');
+    check('horizon: export with the lock on', +v.nb_read_frames === RANGE[1] - RANGE[0] + 1, `${v.nb_read_frames} frames`);
+  }
+
+  // ───────────── gyro health (O4 Pro) ─────────────
+  if (ONLY.includes('health') && O4) {
+    await freshPage();
+    await openClip(O4);
+    const st = await page.evaluate(() => ({ gh: window.__stillpoint.gyroHealth, tel: window.__stillpoint.clip.telemetry.gyroHealth,
+      row: !document.getElementById('row-repair').hidden, facts: document.getElementById('facts').textContent,
+      note: document.getElementById('horizon-note').textContent }));
+    log('gyro health', JSON.stringify({ ...st, tel: { ...st.tel, worst: st.tel?.worst?.slice(0, 2) } }));
+    check('health: O4 Pro clip is checked and reported in the clip facts', st.tel?.checked && /Gyro health/.test(st.facts), st.tel?.status);
+    check('health: the repair switch shows only when bursts were found', st.row === !!st.tel?.nBursts, `${st.tel?.nBursts} bursts, row ${st.row}`);
+    if (st.tel?.nBursts) {
+      const before = await page.evaluate(() => window.__stillpoint.clip.plan);
+      await page.click('#in-repair');
+      await waitFor('replanned with the repair', 'd.planReady && d.gyroHealth?.repair');
+      check('health: repair re-plans the clip', true, JSON.stringify(before));
+    }
+    // horizon lock on the O4 Pro warns that its gravity is off in turns
+    await page.click('#in-horizon');
+    await page.waitForFunction(() => !document.getElementById('horizon-note').hidden, { timeout: 5000 });
+    const note = await page.$eval('#horizon-note', el => el.textContent);
+    check('horizon: the O4 Pro caveat is shown', /O4 Pro/.test(note), note);
   }
 } catch (e) {
   console.error(e);

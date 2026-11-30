@@ -13,8 +13,8 @@
   <meta property="og:description" content="Drop a DJI clip, get it back steady. Decoding, warping and encoding run on your own GPU; nothing is uploaded." />
   <meta property="og:image" content="https://jbittlest.github.io/stillpoint/app/hero-1200.jpg" />
   <meta name="twitter:card" content="summary_large_image" />
-  <script type="module" crossorigin src="/stillpoint/app/assets/index-lMKwCe8_.js"></script>
-  <link rel="stylesheet" crossorigin href="/stillpoint/app/assets/index-DcEewHCS.css">
+  <script type="module" crossorigin src="/stillpoint/app/assets/index-DD3gE-8A.js"></script>
+  <link rel="stylesheet" crossorigin href="/stillpoint/app/assets/index-C9rw91-g.css">
 </head>
 <body data-view="boot">
   <header class="topbar">
@@ -42,13 +42,13 @@
       <p class="lede">Drop a clip from a DJI O3, O4 Pro or Osmo Action 4. Stillpoint reads the gyro your camera recorded and takes out the shake, jello and wobble — on your own GPU. <strong>Your video never leaves this computer.</strong></p>
 
       <label class="drop" id="drop">
-        <input type="file" id="file-input" accept="video/mp4,video/quicktime,.mp4,.mov,.MP4,.MOV" />
+        <input type="file" id="file-input" accept="video/mp4,video/quicktime,.mp4,.mov,.MP4,.MOV" multiple />
         <span class="drop-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24"><path d="M12 16V5m0 0-4.5 4.5M12 5l4.5 4.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M4.5 15.5v1.8A2.7 2.7 0 0 0 7.2 20h9.6a2.7 2.7 0 0 0 2.7-2.7v-1.8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
         </span>
         <span class="drop-text">
           <span class="drop-title">Drop a clip here</span>
-          <span class="drop-sub">or <span class="drop-link">choose a file</span> — the original MP4 from the camera, any length</span>
+          <span class="drop-sub">or <span class="drop-link">choose a file</span> — the original MP4 from the camera, any length. Several at once make a batch.</span>
         </span>
       </label>
 
@@ -116,6 +116,16 @@
     </div>
 
     <aside class="panel">
+      <section class="card card-batch" id="card-batch" hidden>
+        <div class="card-label">Batch <span class="card-aside mono" id="batch-summary"></span></div>
+        <ul class="batch-list" id="batch-list"></ul>
+        <p class="fine batch-note" id="batch-note"></p>
+        <button class="btn btn-primary btn-block" id="btn-batch-run">Stabilize all</button>
+        <div class="batch-actions">
+          <button class="btn btn-ghost btn-sm" id="btn-batch-cancel" hidden>Stop the batch</button>
+          <button class="btn btn-ghost btn-sm" id="btn-batch-clear">Clear the list</button>
+        </div>
+      </section>
       <section class="card card-notes" id="card-notes" hidden>
         <ul class="warnings" id="warnings"></ul>
       </section>
@@ -134,8 +144,25 @@
           <div class="ticks"><span>Tight · steadier</span><span>Wide</span></div>
         </div>
         <label class="switch-row">
-          <span><span class="switch-title">Level horizon</span><span class="switch-sub">Hold the horizon flat through rolls</span></span>
+          <span><span class="switch-title">Level horizon</span><span class="switch-sub" id="horizon-sub">Hold the horizon flat through rolls</span></span>
           <input type="checkbox" id="in-horizon" class="switch" />
+        </label>
+        <div class="sub-controls" id="horizon-controls" hidden>
+          <div class="control">
+            <div class="control-row"><label for="in-hstrength">Strength</label><output id="out-hstrength" class="mono">100%</output></div>
+            <input type="range" id="in-hstrength" min="0.1" max="1" step="0.05" value="1" />
+            <div class="ticks"><span>Gentle</span><span>Full</span></div>
+          </div>
+          <div class="control">
+            <div class="control-row"><label for="in-hlimit">Bank limit</label><output id="out-hlimit" class="mono">0° · fully level</output></div>
+            <input type="range" id="in-hlimit" min="0" max="45" step="1" value="0" />
+            <div class="ticks"><span>Fully level</span><span>Keeps banks to 45°</span></div>
+          </div>
+          <p class="fine horizon-note" id="horizon-note" hidden></p>
+        </div>
+        <label class="switch-row" id="row-repair" hidden>
+          <span><span class="switch-title">Repair gyro bursts</span><span class="switch-sub" id="repair-sub">Removes the false rotations this camera’s gyro recorded</span></span>
+          <input type="checkbox" id="in-repair" class="switch" checked />
         </label>
         <label class="switch-row">
           <span><span class="switch-title">Full-frame fill</span><span class="switch-sub">Steadier at the same width: the edges come from neighbouring frames</span></span>
@@ -171,11 +198,12 @@
 
         <div class="field">
           <div class="field-head"><span class="field-label" id="lbl-aspect">Aspect</span><span class="field-value" id="aspect-state"></span></div>
-          <div class="seg seg-5 seg-aspect" id="seg-aspect" role="radiogroup" aria-labelledby="lbl-aspect">
+          <div class="seg seg-6 seg-aspect" id="seg-aspect" role="radiogroup" aria-labelledby="lbl-aspect">
             <button type="button" role="radio" data-aspect="source" aria-checked="true"><i class="ar" id="ar-source" style="--gw:15px;--gh:8.4px"></i><span>Source</span></button>
             <button type="button" role="radio" data-aspect="16:9"><i class="ar" style="--gw:15px;--gh:8.4px"></i><span>16:9</span></button>
             <button type="button" role="radio" data-aspect="4:3"><i class="ar" style="--gw:13px;--gh:9.75px"></i><span>4:3</span></button>
             <button type="button" role="radio" data-aspect="1:1"><i class="ar" style="--gw:11px;--gh:11px"></i><span>1:1</span></button>
+            <button type="button" role="radio" data-aspect="4:5"><i class="ar" style="--gw:9.6px;--gh:12px"></i><span>4:5</span></button>
             <button type="button" role="radio" data-aspect="9:16"><i class="ar" style="--gw:8.4px;--gh:15px"></i><span>9:16</span></button>
           </div>
         </div>
@@ -223,6 +251,25 @@
             <button type="button" role="radio" data-c="avc">H.264<small>plays anywhere</small></button>
             <button type="button" role="radio" data-c="av1" hidden>AV1<small>smallest · slow</small></button>
           </div>
+        </div>
+
+        <div class="field" id="field-lut">
+          <div class="field-head"><span class="field-label">Colour</span><span class="field-value" id="lut-note">Camera colour</span></div>
+          <div class="lut-row">
+            <span class="lut-name" id="lut-name">No LUT · e.g. D-Log M → Rec.709 (.cube)</span>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-lut">Load .cube…</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-lut-clear" hidden aria-label="Remove LUT">Remove</button>
+            <input type="file" id="in-lut" accept=".cube,.CUBE" hidden />
+          </div>
+          <p class="field-note is-warn" id="lut-error" hidden></p>
+          <label class="switch-row switch-compact" id="row-lut-on" hidden>
+            <span><span class="switch-title">Apply LUT</span><span class="switch-sub" id="lut-sub">Graded on export; the file is tagged Rec.709</span></span>
+            <input type="checkbox" id="in-lut-on" class="switch" />
+          </label>
+          <label class="switch-row switch-compact" id="row-lut-preview" hidden>
+            <span><span class="switch-title">Show in the viewer</span><span class="switch-sub">On the stabilized side of the split</span></span>
+            <input type="checkbox" id="in-lut-preview" class="switch" checked />
+          </label>
         </div>
 
         <dl class="facts facts-tight" id="export-facts"></dl>

@@ -268,10 +268,11 @@ try {
     check('health: O4 Pro clip is checked and reported in the clip facts', st.tel?.checked && /Gyro health/.test(st.facts), st.tel?.status);
     check('health: the repair switch shows only when bursts were found', st.row === !!st.tel?.nBursts, `${st.tel?.nBursts} bursts, row ${st.row}`);
     if (st.tel?.nBursts) {
-      const before = await page.evaluate(() => window.__stillpoint.clip.plan);
+      await waitFor('repair on by default', 'd.planReady && d.gyroHealth?.repair');
       await page.click('#in-repair');
-      await waitFor('replanned with the repair', 'd.planReady && d.gyroHealth?.repair');
-      check('health: repair re-plans the clip', true, JSON.stringify(before));
+      await waitFor('replanned without the repair', 'd.planReady && d.gyroHealth && !d.gyroHealth.repair');
+      check('health: repair is on by default and can be turned off', true);
+      await page.click('#in-repair');
     }
     // horizon lock on the O4 Pro warns that its gravity is off in turns
     await page.click('#in-horizon');

@@ -16,6 +16,7 @@ import { detectCaps, verdict, type Caps } from './caps';
 import { aspectLabel, fmtBytes, fmtDuration, fmtEta, fmtFps, fmtRate, fmtShutter, fmtTime } from './format';
 import { fillDefaultFor, gyroHealthNotes, timingFact, visionDefaultFor } from './health';
 import type { TimecalResult } from '../timecal';
+import { LutError, parseCube, type CubeLut } from '../lut';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -142,6 +143,8 @@ export interface DebugHook {
   refiled?: number;
   /** vision second pass state of the open clip */
   vision?: VisionState;
+  /** colour LUT loaded / applied to exports / shown in the viewer */
+  lut?: { name: string; title: string; size: number; on: boolean; preview: boolean } | null;
 }
 
 export class App {
@@ -181,6 +184,11 @@ export class App {
   /** the file became unavailable during an export (after picking it again, the export starts over) */
   private goneDuringExport = false;
   private uaData: Record<string, unknown> | null = null;
+  /** colour LUT (.cube): loaded file, applied to exports, shown on the stabilized side of the viewer */
+  private lut: CubeLut | null = null;
+  private lutOn = true;
+  private lutPreview = true;
+  private lutError: string | null = null;
   readonly debug: DebugHook = { view: 'boot', planReady: false, exportState: 'idle', events: [] };
 
   async start() {
@@ -725,6 +733,7 @@ export class App {
     this.syncParams = sync;
 
     this.bindExportOptions();
+    this.bindLut();
 
     $('btn-export').addEventListener('click', () => void this.startExport());
     $('btn-cancel').addEventListener('click', () => this.postEngine({ type: 'cancel' }));
@@ -1386,6 +1395,7 @@ export class App {
     const len = this.outLength();
     if (c.frames && Math.abs(len.seconds - secs) > 0.05) rows.push(['Plays for', fmtDuration(len.seconds)]);
     rows.push(['Audio', !c.audio ? 'None' : this.audioKept() ? 'Original, copied' : 'Dropped (speed changes)']);
+    if (this.lut && this.lutOn) rows.push(['Colour', `LUT ${this.lut.title} · Rec.709`]);
     const audioBits = this.audioKept() ? 256e3 : 0;
     rows.push(['Est. size', c.frames && out ? `≈ ${fmtBytes(((this.bitrate() + audioBits) * len.seconds) / 8)}` : '…']);
     $('export-facts').innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd title="${esc(v)}">${esc(v)}</dd>`).join('');
@@ -1407,7 +1417,8 @@ export class App {
   }
 
   private lockControls(lock: boolean) {
-    for (const id of ['in-smooth', 'in-fov', 'in-horizon', 'in-fill', 'in-vision', 'btn-play', 'sel-fps', 'in-custom-w', 'in-custom-fps', 'in-blur']) ($(id) as HTMLInputElement).disabled = lock;
+    for (const id of ['in-smooth', 'in-fov', 'in-horizon', 'in-fill', 'in-vision', 'btn-play', 'sel-fps', 'in-custom-w', 'in-custom-fps', 'in-blur',
+      'btn-lut', 'btn-lut-clear', 'in-lut-on', 'in-lut-preview']) ($(id) as HTMLInputElement).disabled = lock;
     if (!lock && (this.clip?.decodeError || !this.clip?.frames)) ($('btn-play') as HTMLButtonElement).disabled = true;
     for (const b of Array.from(document.querySelectorAll<HTMLButtonElement>('#card-export .seg button'))) b.disabled = lock;
     if (!lock) this.renderExportOptions();
@@ -1429,6 +1440,83 @@ export class App {
     $('tl-head').style.left = `${(c.pres / (c.frames - 1)) * 100}%`;
     const t = c.pts ? c.pts[c.pres] - c.pts[0] : c.pres / (c.fps || 30);
     $('time').innerHTML = `${fmtTime(t)} <span>/ ${fmtTime(c.duration, c.duration < 60)}</span>`;
+  }
+
+  // ───────────────────────── colour LUT ─────────────────────────
+
+  private bindLut() {
+    const input = $('in-lut') as HTMLInputElement;
+    $('btn-lut').addEventListener('click', () => { if (!this.exporting) input.click(); });
+    input.addEventListener('change', () => { const f = input.files?.[0]; input.value = ''; if (f) void this.loadLutFile(f); });
+    $('btn-lut-clear').addEventListener('click', () => {
+      if (this.exporting) return;
+      this.lut = null; this.lutError = null;
+      void lutStore(null);
+      this.applyLut();
+    });
+    const on = $('in-lut-on') as HTMLInputElement, pv = $('in-lut-preview') as HTMLInputElement;
+    on.addEventListener('change', () => { this.lutOn = on.checked; this.saveLutPrefs(); this.applyLut(); });
+    pv.addEventListener('change', () => { this.lutPreview = pv.checked; this.saveLutPrefs(); this.applyLut(); });
+    try {
+      const q = JSON.parse(localStorage.getItem(LUT_PREFS_KEY) ?? '{}') as { on?: boolean; preview?: boolean };
+      if (typeof q.on === 'boolean') this.lutOn = q.on;
+      if (typeof q.preview === 'boolean') this.lutPreview = q.preview;
+    } catch { /* storage blocked */ }
+    // the last LUT loaded (kept in this browser's private storage), so a D-Log M LUT is loaded once
+    void lutStore().then(saved => {
+      if (!saved || this.lut) return;
+      try { this.lut = parseCube(saved.text, saved.name); this.applyLut(); } catch { void lutStore(null); }
+    });
+    this.renderLut();
+  }
+
+  private saveLutPrefs() {
+    try { localStorage.setItem(LUT_PREFS_KEY, JSON.stringify({ on: this.lutOn, preview: this.lutPreview })); } catch { /* not remembered */ }
+  }
+
+  /** Load a .cube LUT picked by the user (turns it on: picking a LUT is the opt-in). */
+  async loadLutFile(f: File) {
+    let text: string;
+    try { text = await f.text(); } catch (e) { this.lutError = `Couldn’t read ${f.name}: ${(e as Error).message}`; this.renderLut(); return; }
+    try {
+      this.lut = parseCube(text, f.name);
+      this.lutError = null;
+      this.lutOn = true;
+      this.saveLutPrefs();
+      void lutStore({ name: f.name, text });
+      this.log(`lut ${f.name} ${this.lut.size}^3`);
+    } catch (e) {
+      this.lutError = e instanceof LutError ? e.message : `Couldn’t read ${f.name}: ${(e as Error).message}`;
+      this.log(`lut error ${this.lutError}`);
+    }
+    this.applyLut();
+  }
+
+  /** Send the LUT state to the engine and refresh the panel. */
+  private applyLut() {
+    const l = this.lut;
+    this.postEngine({ type: 'lut', lut: l && this.lutOn ? l : null, preview: this.lutPreview });
+    this.debug.lut = l ? { name: l.name, title: l.title, size: l.size, on: this.lutOn, preview: this.lutPreview } : null;
+    this.renderLut();
+    this.renderExportFacts();
+  }
+
+  private renderLut() {
+    const l = this.lut;
+    const name = $('lut-name');
+    name.textContent = l ? `${l.title}${l.title !== l.name ? ` · ${l.name}` : ''} · ${l.size}³` : 'No LUT · e.g. D-Log M → Rec.709 (.cube)';
+    name.title = l ? l.name : '';
+    name.classList.toggle('is-set', !!l);
+    $('btn-lut').textContent = l ? 'Change…' : 'Load .cube…';
+    $('btn-lut-clear').hidden = !l;
+    $('row-lut-on').hidden = !l;
+    $('row-lut-preview').hidden = !l || !this.lutOn;
+    ($('in-lut-on') as HTMLInputElement).checked = this.lutOn;
+    ($('in-lut-preview') as HTMLInputElement).checked = this.lutPreview;
+    $('lut-note').textContent = l && this.lutOn ? 'LUT · Rec.709' : 'Camera colour';
+    const err = $('lut-error');
+    err.hidden = !this.lutError;
+    err.textContent = this.lutError ?? '';
   }
 
   // ───────────────────────── scrub / play ─────────────────────────
@@ -1573,6 +1661,26 @@ export class App {
     }
     this.showCard('done');
   }
+}
+
+const LUT_PREFS_KEY = 'stillpoint.lut.v1';
+
+/** The last LUT loaded, in this browser's private storage (OPFS): read (no argument), save, or forget (null). */
+async function lutStore(v?: { name: string; text: string } | null): Promise<{ name: string; text: string } | null> {
+  try {
+    const root = await navigator.storage.getDirectory();
+    const dir = await root.getDirectoryHandle('stillpoint-settings', { create: true });
+    if (v === undefined) {
+      const fh = await dir.getFileHandle('lut.json');
+      const o = JSON.parse(await (await fh.getFile()).text()) as { name: string; text: string };
+      return typeof o?.text === 'string' && typeof o.name === 'string' ? o : null;
+    }
+    if (v === null) { await dir.removeEntry('lut.json').catch(() => {}); return null; }
+    const w = await (await dir.getFileHandle('lut.json', { create: true })).createWritable();
+    await w.write(JSON.stringify(v));
+    await w.close();
+    return v;
+  } catch { return null; }
 }
 
 function esc(s: string): string {

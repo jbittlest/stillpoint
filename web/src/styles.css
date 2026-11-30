@@ -424,6 +424,10 @@ input[type="range"]:disabled { opacity: 0.45; cursor: default; }
 .select option { background: #1b1b20; color: var(--text); }
 .seg-timing { margin-bottom: 0; }
 .switch-compact { padding-top: 12px; }
+.lut-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.lut-name { flex: 1 1 auto; min-width: 0; font-size: 12.5px; color: var(--text3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lut-name.is-set { color: var(--text2); }
+.lut-row .btn { flex: none; }
 .switch-row.is-disabled { cursor: default; }
 .switch-row.is-disabled .switch-title { color: var(--text3); }
 

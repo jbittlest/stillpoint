@@ -117,6 +117,8 @@ export type EngineIn =
   | { type: 'vision-cancel' }
   /** the same clip picked again after it became unreadable (checked by the UI + analysis worker): read from this File */
   | { type: 'refile'; file: File; info: Mp4Info }
+  /** colour LUT (.cube) for exports (null = none); preview: the viewer's stabilized side shows it too */
+  | { type: 'lut'; lut: import('../lut').CubeLut | null; preview: boolean }
   /** test hook: the next `failures` reads of the open clip fail with NotFoundError (Infinity = the file is gone) */
   | { type: 'read-fault'; failures: number };
 

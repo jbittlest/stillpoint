@@ -223,6 +223,25 @@
           </div>
         </div>
 
+        <div class="field" id="field-lut">
+          <div class="field-head"><span class="field-label">Colour</span><span class="field-value" id="lut-note">Camera colour</span></div>
+          <div class="lut-row">
+            <span class="lut-name" id="lut-name">No LUT · e.g. D-Log M → Rec.709 (.cube)</span>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-lut">Load .cube…</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-lut-clear" hidden aria-label="Remove LUT">Remove</button>
+            <input type="file" id="in-lut" accept=".cube,.CUBE" hidden />
+          </div>
+          <p class="field-note is-warn" id="lut-error" hidden></p>
+          <label class="switch-row switch-compact" id="row-lut-on" hidden>
+            <span><span class="switch-title">Apply LUT</span><span class="switch-sub" id="lut-sub">Graded on export; the file is tagged Rec.709</span></span>
+            <input type="checkbox" id="in-lut-on" class="switch" />
+          </label>
+          <label class="switch-row switch-compact" id="row-lut-preview" hidden>
+            <span><span class="switch-title">Show in the viewer</span><span class="switch-sub">On the stabilized side of the split</span></span>
+            <input type="checkbox" id="in-lut-preview" class="switch" checked />
+          </label>
+        </div>
+
         <dl class="facts facts-tight" id="export-facts"></dl>
         <p class="fine export-note" id="export-note"></p>
         <div class="export-cta">

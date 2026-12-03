@@ -12,7 +12,7 @@
 import { createServer, build as viteBuild, preview } from 'vite';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, existsSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, existsSync, readdirSync, rmSync, statSync, writeFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { launch } from './chrome.mjs';
@@ -185,6 +185,22 @@ try {
     const ui = await page.evaluate(() => ({ name: document.getElementById('lut-name').textContent, err: document.getElementById('lut-error').hidden,
       facts: document.getElementById('export-facts').textContent, pv: !document.getElementById('row-lut-preview').hidden }));
     check('lut: panel shows the LUT and the export facts name it', /Negative/.test(ui.name) && ui.err && /Negative/.test(ui.facts) && ui.pv, JSON.stringify(ui));
+    // drag & drop: a .cube dropped on the Colour row loads it (remove first, then drop the same LUT back)
+    await page.click('#btn-lut-clear');
+    await page.waitForFunction(() => !window.__stillpoint.lut, { timeout: 5000 });
+    const negText = readFileSync(negPath, 'utf8');
+    const dropped = await page.evaluate(async (text) => {
+      const field = document.getElementById('field-lut');
+      const dt = new DataTransfer(); dt.items.add(new File([text], 'negative.cube'));
+      const ev = (type) => new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true });
+      window.dispatchEvent(ev('dragenter')); field.dispatchEvent(ev('dragover'));
+      const lit = field.classList.contains('is-over'), veil = document.getElementById('drag-veil').hidden;
+      field.dispatchEvent(ev('drop'));
+      return { lit, veil, lit2: field.classList.contains('is-over') };
+    }, negText);
+    await page.waitForFunction(() => window.__stillpoint.lut?.on, { timeout: 10000 });
+    const nm = await page.evaluate(() => document.getElementById('lut-name').textContent);
+    check('lut: a .cube dropped on Colour loads it (row lights up, veil out of the way)', dropped.lit && dropped.veil && !dropped.lit2 && /Negative/.test(nm), JSON.stringify({ ...dropped, nm }));
     const neg = await exportNow('negative LUT');
     await page.click('#btn-again');
     await (await page.$('#in-lut')).uploadFile(idPath);

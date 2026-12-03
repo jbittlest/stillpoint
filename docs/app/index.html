@@ -13,8 +13,8 @@
   <meta property="og:description" content="Drop a DJI clip, get it back steady. Decoding, warping and encoding run on your own GPU; nothing is uploaded." />
   <meta property="og:image" content="https://jbittlest.github.io/stillpoint/app/hero-1200.jpg" />
   <meta name="twitter:card" content="summary_large_image" />
-  <script type="module" crossorigin src="/stillpoint/app/assets/index-B6jYj9hu.js"></script>
-  <link rel="stylesheet" crossorigin href="/stillpoint/app/assets/index-yLFU1esa.css">
+  <script type="module" crossorigin src="/stillpoint/app/assets/index-qQhpeS7O.js"></script>
+  <link rel="stylesheet" crossorigin href="/stillpoint/app/assets/index-CU2JRj9_.css">
 </head>
 <body data-view="boot">
   <header class="topbar">
@@ -260,7 +260,7 @@
         <div class="field" id="field-lut">
           <div class="field-head"><span class="field-label">Colour</span><span class="field-value" id="lut-note">Camera colour</span></div>
           <div class="lut-row">
-            <span class="lut-name" id="lut-name">No LUT · e.g. D-Log M → Rec.709 (.cube)</span>
+            <span class="lut-name" id="lut-name">No LUT · drop a .cube here, e.g. D-Log M → Rec.709</span>
             <button type="button" class="btn btn-ghost btn-sm" id="btn-lut">Load .cube…</button>
             <button type="button" class="btn btn-ghost btn-sm" id="btn-lut-clear" hidden aria-label="Remove LUT">Remove</button>
             <input type="file" id="in-lut" accept=".cube,.CUBE" hidden />
@@ -330,7 +330,7 @@
     </aside>
   </main>
 
-  <div class="drag-veil" id="drag-veil" hidden><div>Drop to open — several clips make a batch</div></div>
+  <div class="drag-veil" id="drag-veil" hidden><div>Drop to open — several clips make a batch<br><small>.cube LUT? Drop it on Colour</small></div></div>
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
 </body>

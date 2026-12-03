@@ -639,9 +639,28 @@ export class App {
     window.addEventListener('drop', e => {
       if (!hasFiles(e)) return;
       e.preventDefault(); depth = 0; document.body.classList.remove('dragging'); veil.hidden = true;
+      $('field-lut').classList.remove('is-over');
+      const all = Array.from(e.dataTransfer!.files);
+      // a .cube dropped anywhere (the Colour row lights up as a target) loads it as the LUT
+      const cubes = all.filter(f => /\.cube$/i.test(f.name));
+      if (cubes.length) {
+        if (!this.clip) { this.toast('Open a clip first, then drop the .cube on Colour.'); return; }
+        if (this.locked()) { this.toast('Finish or cancel the current export first.'); return; }
+        void this.loadLutFile(cubes[0]);
+        if (all.length === cubes.length) return;
+      }
       if (this.exporting) { this.toast('Finish or cancel the current export first.'); return; }
       if (this.caps && !verdict(this.caps).ok) return;
-      this.openFiles(Array.from(e.dataTransfer!.files));
+      const vids = all.filter(f => !/\.cube$/i.test(f.name));
+      if (vids.length) this.openFiles(vids);
+    });
+    const lutField = $('field-lut');
+    // over the Colour row: drop the blur veil so the row is visible, and light it up
+    lutField.addEventListener('dragover', e => { if (!hasFiles(e)) return; lutField.classList.add('is-over'); veil.hidden = true; });
+    lutField.addEventListener('dragleave', e => {
+      if (lutField.contains(e.relatedTarget as Node)) return;
+      lutField.classList.remove('is-over');
+      if (depth && this.debug.view === 'work') veil.hidden = false;
     });
     const another = () => { if (this.exporting) { this.toast('Finish or cancel the current export first.'); return; } input.click(); };
     $('btn-open-another').addEventListener('click', another);
@@ -2023,7 +2042,7 @@ export class App {
   private renderLut() {
     const l = this.lut;
     const name = $('lut-name');
-    name.textContent = l ? `${l.title}${l.title !== l.name ? ` · ${l.name}` : ''} · ${l.size}³` : 'No LUT · e.g. D-Log M → Rec.709 (.cube)';
+    name.textContent = l ? `${l.title}${l.title !== l.name ? ` · ${l.name}` : ''} · ${l.size}³` : 'No LUT · drop a .cube here, e.g. D-Log M → Rec.709';
     name.title = l ? l.name : '';
     name.classList.toggle('is-set', !!l);
     $('btn-lut').textContent = l ? 'Change…' : 'Load .cube…';

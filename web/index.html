@@ -37,7 +37,7 @@
     <div class="landing-inner">
       <p class="eyebrow">Gyro-precise stabilization · right in your browser</p>
       <h1 class="headline">Steady footage,<br />straight off the card.</h1>
-      <p class="lede">Drop a clip from a DJI O3, O4 Pro or Osmo Action 4. Stillpoint reads the gyro your camera recorded and takes out the shake, jello and wobble — on your own GPU. <strong>Your video never leaves this computer.</strong></p>
+      <p class="lede">Drop clips from a DJI O3, O4 Pro or Osmo Action 4. Stillpoint reads the gyro your camera recorded and takes out the shake, jello and wobble — on your own GPU. <strong>Your video never leaves this computer.</strong></p>
 
       <label class="drop" id="drop">
         <input type="file" id="file-input" accept="video/mp4,video/quicktime,.mp4,.mov,.MP4,.MOV" multiple />
@@ -45,8 +45,8 @@
           <svg viewBox="0 0 24 24"><path d="M12 16V5m0 0-4.5 4.5M12 5l4.5 4.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M4.5 15.5v1.8A2.7 2.7 0 0 0 7.2 20h9.6a2.7 2.7 0 0 0 2.7-2.7v-1.8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
         </span>
         <span class="drop-text">
-          <span class="drop-title">Drop a clip here</span>
-          <span class="drop-sub">or <span class="drop-link">choose a file</span> — the original MP4 from the camera, any length. Several at once make a batch.</span>
+          <span class="drop-title">Drop one clip or several</span>
+          <span class="drop-sub">or <span class="drop-link">choose files</span> — the original MP4s from the camera, any length. Pick several clips to stabilize them all at once with the same settings.</span>
         </span>
       </label>
 
@@ -117,6 +117,10 @@
       <section class="card card-batch" id="card-batch" hidden>
         <div class="card-label">Batch <span class="card-aside mono" id="batch-summary"></span></div>
         <ul class="batch-list" id="batch-list"></ul>
+        <div class="batch-overall" id="batch-overall" hidden>
+          <div class="batch-overall-bar" role="progressbar" aria-label="Batch progress" aria-valuemin="0" aria-valuemax="100" id="batch-overall-track"><i id="batch-overall-bar"></i></div>
+          <span class="mono" id="batch-overall-text"></span>
+        </div>
         <p class="fine batch-note" id="batch-note"></p>
         <button class="btn btn-primary btn-block" id="btn-batch-run">Stabilize all</button>
         <div class="batch-actions">
@@ -324,7 +328,7 @@
     </aside>
   </main>
 
-  <div class="drag-veil" id="drag-veil" hidden><div>Drop to open</div></div>
+  <div class="drag-veil" id="drag-veil" hidden><div>Drop to open — several clips make a batch</div></div>
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
   <script type="module" src="/src/main.ts"></script>

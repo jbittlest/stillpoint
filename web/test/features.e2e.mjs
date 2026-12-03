@@ -4,7 +4,8 @@
 // ffprobe / ffmpeg.
 //
 //   node test/features.e2e.mjs [--only lut,horizon,batch,health] [--clip PATH] [--clip2 PATH] [--range 0:89]
-//                              [--o4 PATH] [--out DIR] [--keep] [--prod]
+//                              [--o4 PATH] [--out DIR] [--keep] [--prod] [--url URL]
+//                              [--batch-clips A,B,C] [--batch-bench] [--batch-vision on|off] [--batch-mode seq|ahead]
 //
 // Never opens a visible window (--headless=new). Outputs go to ~/Library/Application Support/Stillpoint/scratch/webfeat
 // and are deleted at the end unless --keep.
@@ -21,6 +22,12 @@ const opt = (k, d) => { const i = args.indexOf('--' + k); return i >= 0 ? (args[
 const O3 = process.env.STILLPOINT_O3_DIR ?? join(homedir(), 'Desktop/untitled folder 4');
 const CLIP = opt('clip', join(O3, 'DJI_0026.MP4'));
 const CLIP2 = opt('clip2', join(O3, 'DJI_0026.MP4'));
+// the batch section: three whole local O3 clips (4K60 H.264, ~50-64 s each)
+const BATCH_CLIPS = String(opt('batch-clips', ['DJI_0025.MP4', 'DJI_0028.MP4', 'DJI_0034.MP4'].map(n => join(O3, n)).join(','))).split(',');
+const BENCH = !!opt('batch-bench', false);
+const VISION = String(opt('batch-vision', 'on')) !== 'off';
+// ?sp_batch=seq|ahead: force the batch's concurrency policy (default: the app picks)
+const BATCH_MODE = opt('batch-mode', '');
 const O4 = opt('o4', '');
 const RANGE = String(opt('range', '0:89')).split(':').map(Number);
 const ONLY = String(opt('only', 'lut,horizon,batch,health')).split(',');
@@ -28,14 +35,26 @@ const OUT = opt('out', join(homedir(), 'Library/Application Support/Stillpoint/s
 const KEEP = !!opt('keep', false);
 const PROD = !!opt('prod', false);
 mkdirSync(OUT, { recursive: true });
-const dlDir = join(OUT, 'downloads');
-rmSync(dlDir, { recursive: true, force: true });
-mkdirSync(dlDir, { recursive: true });
+const dlRoot = join(OUT, 'downloads');
+rmSync(dlRoot, { recursive: true, force: true });
+mkdirSync(dlRoot, { recursive: true });
+/** each section downloads into its own folder (same-named exports of different sections never collide) */
+let dlDir = dlRoot;
+/** never read a file that is only in iCloud (reading it would download it) */
+function assertLocal(p) {
+  const l = execFileSync('ls', ['-lO', p]).toString();
+  if (/dataless/.test(l)) throw new Error(`${p} is in iCloud only (dataless) — not reading it`);
+}
 const log = (...a) => console.log(`[feat ${(performance.now() / 1000).toFixed(1)}s]`, ...a);
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 let server, base;
-if (PROD) {
+const URL_ = opt('url', '');
+if (URL_) {
+  // an app served elsewhere (e.g. an older build, for before / after timings)
+  base = URL_;
+  server = { close: async () => {} };
+} else if (PROD) {
   const outDir = join(OUT, 'build/stillpoint/app');
   await viteBuild({ root, configFile: join(root, 'vite.config.ts'), base: '/stillpoint/app/', logLevel: 'error', build: { outDir, emptyOutDir: true } });
   server = await preview({ root, configFile: join(root, 'vite.config.ts'), base: '/stillpoint/app/', build: { outDir }, preview: { port: 0, host: '127.0.0.1' }, logLevel: 'error' });
@@ -56,8 +75,11 @@ const browser = await launch();
 let page, cdp, evShown = 0;
 const downloads = new Map();
 
-async function freshPage(query = {}) {
+async function freshPage(query = {}, section = 'main') {
   if (page) await page.close();
+  dlDir = join(dlRoot, section);
+  mkdirSync(dlDir, { recursive: true });
+  downloads.clear();
   page = await browser.newPage();
   evShown = 0;
   page.on('console', m => { const t = m.text(); if (m.type() === 'error') console.log('[page]', m.type(), t.slice(0, 300)); });
@@ -133,9 +155,10 @@ const psnr = (a, b, pre = '') => {
 };
 
 try {
+  if (ONLY.some(s => s !== 'batch')) assertLocal(CLIP);
   // ───────────── colour LUT ─────────────
   if (ONLY.includes('lut')) {
-    await freshPage();
+    await freshPage({}, 'lut');
     await openClip(CLIP);
     await page.evaluate((a, b) => window.__sp_range(a, b), RANGE[0], RANGE[1]);
     const plain = await exportNow('no LUT');
@@ -189,53 +212,111 @@ try {
   }
 
   // ───────────── batch queue ─────────────
+  // Three real O3 clips (whole, 1080p, Max smoothness on) + a gyro-less file + a broken (truncated) file, one extra clip
+  // removed from the list before the start. Checks: per-clip states / reasons, the pipeline overlap (clip 2's analysis
+  // starts before clip 1's export ends), names, frame counts of every output. --batch-bench: only the three clips,
+  // nothing else checked but the total time (for before / after comparisons).
   if (ONLY.includes('batch')) {
-    await freshPage();
-    // two real clips (the second a hard link of the first under another name: no extra disk) + a file without gyro
-    const b2 = join(OUT, 'DJI_0026b.MP4');
-    rmSync(b2, { force: true });
-    execFileSync('ln', [CLIP, b2]);
-    const nog = join(OUT, 'nogyro.mp4');
-    execFileSync('ffmpeg', ['-v', 'error', '-y', '-t', '1', '-i', CLIP, '-map', '0:v:0', '-map_metadata', '-1', '-c:v', 'libx264', '-preset', 'ultrafast', '-vf', 'scale=640:-2', nog]);
+    await freshPage({ sp_vision: VISION ? 'on' : 'off', ...(BATCH_MODE ? { sp_batch: BATCH_MODE } : {}) }, 'batch');
+    const clips = BATCH_CLIPS;
+    for (const c of clips) assertLocal(c);
+    const names = clips.map(c => c.split('/').pop());
+    const srcFrames = Object.fromEntries(clips.map(c => [c.split('/').pop(), +JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0',
+      '-show_entries', 'stream=nb_frames', '-of', 'json', c]).toString()).streams[0].nb_frames]));
+    const extra = [];
+    let nog, broken, spare;
+    if (!BENCH) {
+      nog = join(OUT, 'nogyro.mp4');
+      execFileSync('ffmpeg', ['-v', 'error', '-y', '-t', '1', '-i', clips[0], '-map', '0:v:0', '-map_metadata', '-1', '-c:v', 'libx264', '-preset', 'ultrafast', '-vf', 'scale=640:-2', nog]);
+      // a copy that stopped early: no index (moov) -> can't be read
+      broken = join(OUT, 'zz_broken.mp4');
+      writeFileSync(broken, execFileSync('head', ['-c', '3000000', clips[0]], { maxBuffer: 1 << 26 }));
+      // removed from the list before the start (a hard link: no extra disk)
+      spare = join(OUT, 'DJI_spare.MP4');
+      rmSync(spare, { force: true });
+      execFileSync('ln', [clips[0], spare]);
+      extra.push(nog, broken, spare);
+    }
     const input = await page.$('#file-input');
-    await input.uploadFile(b2, nog, CLIP);
-    await waitFor('batch listed', 'd.batch?.items?.length === 3', 30000);
+    const hint = await page.evaluate(() => document.querySelector('.drop-title')?.textContent + ' | ' + document.querySelector('.drop-sub')?.textContent);
+    if (!BENCH) check('batch: the drop zone says several clips can be picked', /clips/i.test(hint), hint);
+    await input.uploadFile(...clips, ...extra);
+    const nAll = clips.length + extra.length;
+    await waitFor('batch listed', `d.batch?.items?.length === ${nAll}`, 30000);
+    const sorted = [...names, ...extra.map(e => e.split('/').pop())].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
     const listed = await page.evaluate(() => window.__stillpoint.batch.items.map(i => i.name));
-    check('batch: three files make a sorted batch list', JSON.stringify(listed) === JSON.stringify(['DJI_0026.MP4', 'DJI_0026b.MP4', 'nogyro.mp4']), JSON.stringify(listed));
-    await waitFor('first clip planned', 'd.planReady && d.clip?.name === "DJI_0026.MP4"');
+    check('batch: the files make a sorted batch list', JSON.stringify(listed) === JSON.stringify(sorted), JSON.stringify(listed));
+    if (!BENCH) {
+      // remove one clip before the start (its × button)
+      const i = listed.indexOf('DJI_spare.MP4');
+      await page.click(`#batch-list li[data-i="${i}"] .batch-remove`);
+      await waitFor('removed', `d.batch?.items?.length === ${nAll - 1}`, 10000);
+      const after = await page.evaluate(() => window.__stillpoint.batch.items.map(i => i.name));
+      check('batch: a clip can be removed before the start', !after.includes('DJI_spare.MP4') && after.length === nAll - 1, JSON.stringify(after));
+    }
+    await waitFor('first clip planned', `d.planReady && d.clip?.name === ${JSON.stringify(names[0])}`);
     // settings made on the first clip apply to all: 1080p output
     await page.click('#seg-size button[data-size="1080p"]');
-    const nFrames = await page.evaluate(() => window.__stillpoint.clip.frames);
-    await page.waitForFunction(() => !document.getElementById('btn-batch-run').disabled, { timeout: 60000 });
+    await page.waitForFunction(() => !document.getElementById('btn-batch-run').disabled, { timeout: 120000 });
     const t0 = performance.now();
     await page.click('#btn-batch-run');
     await waitFor('batch running', 'd.batch?.running', 30000);
-    await waitFor('batch finished', '!d.batch?.running', 1800000);
-    const items = await page.evaluate(() => window.__stillpoint.batch.items);
-    log('batch', JSON.stringify(items), `${((performance.now() - t0) / 1000).toFixed(1)} s`);
-    check('batch: both clips exported, the gyro-less file skipped with a reason',
-      items[0].state === 'done' && items[1].state === 'done' && items[2].state === 'skipped' && /gyro/.test(items[2].note ?? ''), JSON.stringify(items));
-    check('batch: output names carry the size (Mac-app naming)', items[0].out === 'DJI_0026_stillpoint_1920x1080.mp4' && items[1].out === 'DJI_0026b_stillpoint_1920x1080.mp4', `${items[0].out}, ${items[1].out}`);
-    // the downloads: two complete 1080p files with every frame
+    let lastP = 0;
+    for (;;) {
+      const s = await page.evaluate(() => ({ b: window.__stillpoint.batch, ev: window.__stillpoint.events.slice() }));
+      for (const e of s.ev.slice(evShown)) if (!/^\S+ (frame|encoder)/.test(e)) log('[app]', e);
+      evShown = s.ev.length;
+      if (!s.b?.running) break;
+      if (performance.now() - lastP > 10000) {
+        lastP = performance.now();
+        log('progress', s.b.progress ? `${Math.round(s.b.progress.f * 100)}% eta ${Math.round(s.b.progress.etaS ?? -1)} s` : '-', s.b.items.map(i => `${i.name}:${i.state}${i.f !== undefined ? ' ' + Math.round(i.f * 100) + '%' : ''}`).join(' '));
+      }
+      if (performance.now() - t0 > 3600e3) throw new Error('batch timeout');
+      await new Promise(r => setTimeout(r, 500));
+    }
+    const wall = (performance.now() - t0) / 1000;
+    const b = await page.evaluate(() => window.__stillpoint.batch);
+    const items = b.items;
+    log('batch', JSON.stringify(items), `${wall.toFixed(1)} s`, JSON.stringify(b.policy ?? null));
+    results['batch: total time (s)'] = { ok: true, detail: `${wall.toFixed(1)} s for ${clips.length} clips${b.policy ? ' ' + JSON.stringify(b.policy) : ''}` };
+    const byName = Object.fromEntries(items.map(i => [i.name, i]));
+    check('batch: every real clip exported', names.every(n => byName[n]?.state === 'done'), JSON.stringify(items.map(i => [i.name, i.state, i.note])));
+    if (!BENCH) {
+      const ng = byName['nogyro.mp4'], br = byName['zz_broken.mp4'];
+      check('batch: the gyro-less file is skipped with a reason', ng?.state === 'skipped' && /gyro/i.test(ng.note ?? ''), JSON.stringify(ng));
+      check('batch: the broken file fails with a reason, the rest carry on', br?.state === 'failed' && !!br.note && names.every(n => byName[n]?.state === 'done'), JSON.stringify(br));
+      check('batch: output names (Mac-app naming)', names.every(n => byName[n]?.out === n.replace(/\.[^.]+$/, '') + '_stillpoint_1920x1080.mp4'), names.map(n => byName[n]?.out).join(', '));
+      // pipelining: the next clip's analysis starts before the previous clip's export ends
+      const tA = byName[names[1]]?.t, tE = byName[names[0]]?.t;
+      check('batch: clip 2 is analysed while clip 1 exports', !!tA && !!tE && tA.a0 < tE.e1 && tE.e0 < tE.e1,
+        tA && tE ? `clip2 analysis ${tA.a0?.toFixed(1)}–${tA.a1?.toFixed(1)} s, clip1 export ${tE.e0?.toFixed(1)}–${tE.e1?.toFixed(1)} s` : JSON.stringify(items));
+      const prog = b.progress;
+      check('batch: overall progress reaches 100%', prog && prog.f >= 0.999, JSON.stringify(prog));
+    }
+    // the downloads: complete 1080p files with every frame
     const t1 = performance.now();
     let files = [];
-    while (performance.now() - t1 < 60000) {
-      files = readdirSync(dlDir).filter(n => /^DJI_0026b?_stillpoint_1920x1080.*\.mp4$/.test(n));
-      if (files.length >= 2) break;
+    const want = names.map(n => n.replace(/\.[^.]+$/, '') + '_stillpoint_1920x1080.mp4');
+    while (performance.now() - t1 < 120000) {
+      files = readdirSync(dlDir).filter(n => want.includes(n));
+      if (files.length >= want.length && !readdirSync(dlDir).some(n => n.endsWith('.crdownload'))) break;
       await new Promise(r => setTimeout(r, 300));
     }
-    const probes = files.map(f => probe(join(dlDir, f)).streams.find(x => x.codec_type === 'video'));
-    check('batch: two downloads, 1920x1080, every frame', files.length === 2 && probes.every(v => v.width === 1920 && v.height === 1080 && +v.nb_read_frames === nFrames),
-      JSON.stringify(probes.map((v, i) => [files[i], v.width, v.height, v.nb_read_frames])) + ` expected ${nFrames}`);
-    // a cancel stops the queue: run again (both done -> "All exported"), so check the button state instead
-    const btn = await page.evaluate(() => ({ text: document.getElementById('btn-batch-run').textContent, dis: document.getElementById('btn-batch-run').disabled }));
-    check('batch: nothing left to do afterwards', btn.dis && /All exported/.test(btn.text), JSON.stringify(btn));
-    rmSync(b2, { force: true }); rmSync(nog, { force: true });
+    const probes = want.map(f => files.includes(f) ? probe(join(dlDir, f)).streams.find(x => x.codec_type === 'video') : null);
+    check('batch: one download per clip, 1920x1080, every frame', probes.every((v, i) => v && v.width === 1920 && v.height === 1080 && +v.nb_read_frames === srcFrames[names[i]]),
+      JSON.stringify(probes.map((v, i) => [want[i], v?.width, v?.height, v?.nb_read_frames, srcFrames[names[i]]])));
+    if (!BENCH) {
+      const btn = await page.evaluate(() => ({ text: document.getElementById('btn-batch-run').textContent, dis: document.getElementById('btn-batch-run').disabled }));
+      // done and skipped clips are finished; the failed one is offered again
+      check('batch: afterwards only the failed clip is left to try again', !btn.dis && /the other 1\b/.test(btn.text), JSON.stringify(btn));
+    }
+    for (const f of readdirSync(dlDir)) rmSync(join(dlDir, f), { force: true });
+    for (const f of extra) rmSync(f, { force: true });
   }
 
   // ───────────── horizon lock UI ─────────────
   if (ONLY.includes('horizon')) {
-    await freshPage();
+    await freshPage({}, 'horizon');
     await openClip(CLIP);
     const hidden0 = await page.$eval('#horizon-controls', el => el.hidden);
     await page.click('#in-horizon');
@@ -259,7 +340,7 @@ try {
 
   // ───────────── gyro health (O4 Pro) ─────────────
   if (ONLY.includes('health') && O4) {
-    await freshPage();
+    await freshPage({}, 'health');
     await openClip(O4);
     const st = await page.evaluate(() => ({ gh: window.__stillpoint.gyroHealth, tel: window.__stillpoint.clip.telemetry.gyroHealth,
       row: !document.getElementById('row-repair').hidden, facts: document.getElementById('facts').textContent,
@@ -286,7 +367,7 @@ try {
 } finally {
   await browser.close().catch(() => {});
   await server.close();
-  if (!KEEP) rmSync(dlDir, { recursive: true, force: true });
+  if (!KEEP) rmSync(dlRoot, { recursive: true, force: true });
   for (const f of ['negative.cube', 'identity.cube', 'curve.cube']) rmSync(join(OUT, f), { force: true });
   console.log(JSON.stringify({ results, failures }, null, 1));
   process.exit(failures.length ? 1 : 0);

@@ -93,6 +93,8 @@ export interface ExportSettings {
   last: number;
   includeAudio: boolean;
   sink: SinkRequest;
+  /** browser-storage (OPFS) export to keep when clearing the old ones (a batch's previous clip, maybe still downloading) */
+  keepOpfs?: string;
   /** default: the plan's size at the source frame rate (the pre-options export) */
   output?: OutputChoice;
 }
@@ -111,6 +113,8 @@ export type EngineIn =
   | { type: 'init'; before?: OffscreenCanvas; after?: OffscreenCanvas; debug?: EngineDebug }
   | { type: 'resize'; w: number; h: number }
   | { type: 'open'; file: File; info: Mp4Info }
+  /** forget the open clip: stop its work, free its decoder, held frames and GPU plan (the batch's analysis lane) */
+  | { type: 'close' }
   | { type: 'plan'; plan: Plan; id: number }
   | { type: 'seek'; pres: number }
   | { type: 'play'; from: number; to: number; loop: boolean }

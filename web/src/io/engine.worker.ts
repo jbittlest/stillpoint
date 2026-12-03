@@ -305,7 +305,26 @@ async function open(m: Extract<EngineIn, { type: 'open' }>) {
   } finally {
     release();
   }
-  if (ok) await seek(0);
+  // (a headless engine — the batch's analysis lane — shows nothing: no first frame to decode)
+  if (ok && bctx) await seek(0);
+}
+
+/** Forget the open clip (batch analysis lane, between clips): abort its work, free the decoder + frames + GPU plan. */
+async function close() {
+  visionCtl?.abort();
+  exporting?.abort();
+  stopPlayback();
+  seekCtl?.abort();
+  seekGen++;
+  const release = await acquireDecoder();
+  try {
+    releaseHeld(); heldPres = -1;
+    warper?.destroy(); warper = null; plan = null; planIdx = null; warperPlanId = -1;
+    dropPreviewWarper();
+    session = null; index = null; video = null; file = null; info = null;
+  } finally {
+    release();
+  }
 }
 
 async function applyPlan(p: Plan, id: number) {
@@ -486,7 +505,7 @@ async function runExport(s: ExportSettings) {
     const outFps = schedule.fps ?? 1 / index.frameDur;
     const enc = await chooseEncoder({ width: geo.outW, height: geo.outH, fps: outFps, bitrate: s.bitrate, prefer: s.prefer });
     if (!enc) throw new Error(`This browser cannot encode video at ${geo.outW}×${geo.outH} ${outFps.toFixed(2)} fps.`);
-    if (s.sink.kind !== 'fsa') await clearOpfsExports();
+    if (s.sink.kind !== 'fsa') await clearOpfsExports(s.keepOpfs);
     const sink = await createSink(s.sink);
     const cs = colorSpaceOf(video);
     // a LUT grades to Rec.709 (e.g. D-Log M -> Rec.709): the output is BT.709 whatever the source was tagged
@@ -608,6 +627,7 @@ scope.onmessage = (ev: MessageEvent<EngineIn>) => {
       }
       break;
     case 'open': serial(() => open(m)); break;
+    case 'close': serial(() => close()); break;
     case 'plan': serial(() => applyPlan(m.plan, m.id)); break;
     case 'seek': if (!exporting) { stopPlayback(); void seek(m.pres); } break;
     case 'play': void play(m.from, m.to, m.loop); break;

@@ -17,6 +17,8 @@ import { aspectLabel, fmtBytes, fmtDuration, fmtEta, fmtFps, fmtRate, fmtShutter
 import { fillDefaultFor, gyroHealthNotes, timingFact, visionDefaultFor } from './health';
 import type { TimecalResult } from '../timecal';
 import { LutError, parseCube, type CubeLut } from '../lut';
+import { batchIdle, batchProgress, choosePolicy, decide, isFinished, isSkipReason, SEQUENTIAL, type ItemState, type Policy } from './batchsched';
+import { PrepLane, type PrepOk } from './batchprep';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -98,8 +100,40 @@ interface ClipState {
   vision: VisionState;
 }
 
-type BatchState = 'waiting' | 'opening' | 'preparing' | 'exporting' | 'done' | 'failed' | 'skipped' | 'cancelled';
-interface BatchItem { file: File; state: BatchState; note?: string; out?: string }
+type BatchState = ItemState;
+interface BatchItem {
+  file: File;
+  state: BatchState;
+  note?: string;
+  out?: string;
+  /** where it was analysed: the page itself ('main') or the look-ahead lane ('prep', results held there until adopted) */
+  lane?: 'main' | 'prep';
+  prep?: PrepOk;
+  /** analysis / export fractions */
+  fa: number;
+  fe: number;
+  /** analysis + export start / end (s since the batch started) */
+  t: { a0?: number; a1?: number; e0?: number; e1?: number };
+  /** the export was retried once without the look-ahead lane */
+  retried?: boolean;
+}
+interface Batch {
+  items: BatchItem[];
+  running: boolean;
+  cancel: boolean;
+  dir: FileSystemDirectoryHandle | null;
+  names: Set<string>;
+  policy: Policy;
+  lane: PrepLane | null;
+  /** the vision pass runs on every clip (Max smoothness on) */
+  vision: boolean;
+  t0: number;
+  /** overall fraction already done at the start (the open clip is analysed) */
+  baseF: number;
+  /** total wall time of the last run (s) */
+  seconds?: number;
+}
+type BatchDebugItem = { name: string; state: BatchState; note?: string; out?: string; f?: number; lane?: string; t?: BatchItem['t'] };
 
 interface VisionState {
   state: 'idle' | 'running' | 'folding' | 'done' | 'failed';
@@ -149,7 +183,7 @@ export interface DebugHook {
   /** gyro health check of the open clip, and whether its repair is on */
   gyroHealth?: { status: string; nBursts: number; repair: boolean };
   /** batch queue (several clips dropped / picked at once) */
-  batch?: { running: boolean; items: Array<{ name: string; state: BatchState; note?: string; out?: string }> } | null;
+  batch?: { running: boolean; policy?: Policy; progress?: { f: number; etaS: number }; seconds?: number; items: BatchDebugItem[] } | null;
   /** colour LUT loaded / applied to exports / shown in the viewer */
   lut?: { name: string; title: string; size: number; on: boolean; preview: boolean } | null;
 }
@@ -197,7 +231,10 @@ export class App {
   private lutPreview = true;
   private lutError: string | null = null;
   /** batch queue: several clips picked / dropped at once, exported one after another with the same settings */
-  private batch: { items: BatchItem[]; running: boolean; cancel: boolean; dir: FileSystemDirectoryHandle | null; names: Set<string> } | null = null;
+  private batch: Batch | null = null;
+  /** clip generations are allocated here for both analysis workers (the page's and the batch lane's) */
+  private genSeq = 0;
+  private batchRenderTimer = 0;
   readonly debug: DebugHook = { view: 'boot', planReady: false, exportState: 'idle', events: [] };
 
   async start() {
@@ -215,7 +252,7 @@ export class App {
       this.postEngine({ type: 'read-fault', failures: n });
       this.postAnalysis({ type: 'read-fault', failures: n });
     };
-    window.addEventListener('beforeunload', e => { if (this.exporting) { e.preventDefault(); e.returnValue = ''; } });
+    window.addEventListener('beforeunload', e => { if (this.exporting || this.batch?.running) { e.preventDefault(); e.returnValue = ''; } });
     void this.loadUaData();
     this.bindLanding();
     this.bindWorkspace();
@@ -243,11 +280,9 @@ export class App {
   // ───────────────────────── workers ─────────────────────────
 
   private startWorkers() {
-    this.analysis = new Worker(new URL('../io/analysis.worker.ts', import.meta.url), { type: 'module', name: 'stillpoint-analysis' });
+    this.bindAnalysis(newAnalysisWorker());
     this.engine = new Worker(new URL('../io/engine.worker.ts', import.meta.url), { type: 'module', name: 'stillpoint-engine' });
-    this.analysis.onmessage = e => this.onAnalysis(e.data as AnalysisOut);
     this.engine.onmessage = e => this.onEngine(e.data as EngineOut);
-    this.analysis.onerror = e => this.fail('The analysis worker crashed: ' + (e.message || 'unknown error'));
     this.engine.onerror = e => this.fail('The render engine crashed: ' + (e.message || 'unknown error'));
     const before = ($('cv-before') as HTMLCanvasElement).transferControlToOffscreen();
     const after = ($('cv-after') as HTMLCanvasElement).transferControlToOffscreen();
@@ -258,6 +293,13 @@ export class App {
     if (q.get('sp_stall')) debug.stallMs = Math.max(500, +q.get('sp_stall')! || 0);
     if (q.get('sp_blur') === 'frames' || q.get('sp_blur') === 'shutter') debug.blur = q.get('sp_blur') as 'frames' | 'shutter';
     this.postEngine({ type: 'init', before, after, debug }, [before, after]);
+  }
+
+  /** The page's analysis worker (the batch swaps in its look-ahead lane's worker, which holds the next clip). */
+  private bindAnalysis(w: Worker) {
+    this.analysis = w;
+    w.onmessage = e => this.onAnalysis(e.data as AnalysisOut);
+    w.onerror = e => this.fail('The analysis worker crashed: ' + (e.message || 'unknown error'));
   }
 
   private postEngine(m: EngineIn, transfer: Transferable[] = []) { this.engine.postMessage(m, transfer); }
@@ -279,17 +321,18 @@ export class App {
         break;
       }
       case 'progress':
-        if (m.stage === 'telemetry') this.status('Reading gyro…', m.f);
+        if (m.stage === 'telemetry') { this.status('Reading gyro…', m.f); this.batchMainProgress(this.batch?.vision ? 0.1 * m.f : 0.6 * m.f); }
         else if (m.id === c.planId) { this.status('Planning the camera path…', m.f); }
         break;
       case 'telemetry':
         this.log('telemetry');
         c.tel = m.summary;
-        if (!this.fillTouched) {
+        // (a running batch keeps the settings it started with: no per-camera defaults)
+        if (!this.fillTouched && !this.batch?.running) {
           ($('in-fill') as HTMLInputElement).checked = fillDefaultFor(m.summary.camera);
           this.syncParams?.();
         }
-        if (!this.visionTouched) {
+        if (!this.visionTouched && !this.batch?.running) {
           ($('in-vision') as HTMLInputElement).checked = visionDefaultFor(m.summary.camera) && !m.summary.eisBaked;
           this.syncParams?.();
         }
@@ -470,6 +513,7 @@ export class App {
         const c = this.clip; if (!c || m.id !== c.vision.id || c.vision.state !== 'running') return;
         c.vision.done = m.done; c.vision.total = m.total; c.vision.fps = m.fps;
         this.renderVision();
+        this.batchMainProgress(0.2 + 0.77 * (m.total ? m.done / m.total : 0));
         break;
       }
       case 'vision-done': {
@@ -511,6 +555,10 @@ export class App {
       case 'export-progress':
         this.debug.progress = m.p;
         this.renderProgress(m.p);
+        if (this.batch?.running) {
+          const it = this.batch.items.find(i => i.state === 'exporting' && i.file === this.clip?.file);
+          if (it) { it.fe = m.p.total ? m.p.done / m.p.total : 0; this.renderBatchSoon(); }
+        }
         break;
       case 'export-done':
         this.log(`export done ${m.result.frames} frames ${m.result.fps.toFixed(1)} fps`);
@@ -606,8 +654,8 @@ export class App {
   openFiles(files: File[]) {
     const vids = files.filter(f => /\.(mp4|mov|m4v)$/i.test(f.name) || /^video\//.test(f.type));
     if (files.length && !vids.length) { this.toast(`“${files[0].name}” doesn’t look like a video file.`); return; }
-    if (vids.length <= 1) { if (vids[0]) { if (!this.batch?.running) this.setBatch(null); this.openFile(vids[0]); } return; }
-    if (this.batch?.running) { this.toast('A batch is running — cancel it first.'); return; }
+    if (this.batch?.running) { this.toast('A batch is running — stop it first.'); return; }
+    if (vids.length <= 1) { if (vids[0]) { this.setBatch(null); this.openFile(vids[0]); } return; }
     vids.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
     this.setBatch(vids);
     this.openFile(vids[0]);
@@ -619,6 +667,14 @@ export class App {
       return;
     }
     this.log(`open ${file.name} ${file.size}`);
+    this.resetClip(file);
+    this.gen = ++this.genSeq;
+    this.postAnalysis({ type: 'analyze', gen: this.gen, file });
+    this.renderBatch();
+  }
+
+  /** A fresh clip state + UI for `file` (opening it, or adopting it from the batch's look-ahead lane). */
+  private resetClip(file: File) {
     this.clip = { file, frames: 0, fps: 0, duration: 0, planId: 0, appliedPlanId: -1, inP: 0, outP: 0, pres: 0, vision: { state: 'idle', id: 0 } };
     this.debug.clip = { name: file.name, frames: 0, fps: 0 };
     this.debug.planReady = false;
@@ -642,8 +698,6 @@ export class App {
     this.updateExportButton();
     this.setView('work');
     this.status('Opening…', 0);
-    this.postAnalysis({ type: 'analyze', gen: ++this.gen, file });
-    this.renderBatch();
   }
 
   private requestPlan(immediate = false) {
@@ -779,6 +833,7 @@ export class App {
       const li = (e.target as HTMLElement).closest<HTMLElement>('li[data-i]');
       const b = this.batch;
       if (!li || !b || b.running || this.exporting) return;
+      if ((e.target as HTMLElement).closest('.batch-remove')) { this.removeFromBatch(+li.dataset.i!); return; }
       const it = b.items[+li.dataset.i!];
       if (it && it.file !== this.clip?.file) this.openFile(it.file);
     });
@@ -1174,7 +1229,7 @@ export class App {
     $('clip-notes').innerHTML = diag.map(x => `<li>${esc(x)}</li>`).join('');
     $('clip-notes').hidden = !diag.length;
     const noStab = !!c.telError || !!t?.eisBaked;
-    for (const id of ['in-smooth', 'in-fov', 'in-horizon', 'in-hstrength', 'in-hlimit', 'in-repair', 'in-fill', 'in-vision']) ($(id) as HTMLInputElement).disabled = noStab || this.exporting;
+    for (const id of ['in-smooth', 'in-fov', 'in-horizon', 'in-hstrength', 'in-hlimit', 'in-repair', 'in-fill', 'in-vision']) ($(id) as HTMLInputElement).disabled = noStab || this.locked();
     this.renderRepair();
     this.renderHorizon();
     $('warnings').innerHTML = w.join('');
@@ -1303,8 +1358,8 @@ export class App {
 
   /** geometry the camera path is solved for: the largest rectangle of the chosen aspect inside the source (undefined
    *  = the source's own aspect: the default plan) */
-  private planOutput(): OutputGeometry | undefined {
-    const d = this.srcDims();
+  private planOutput(dims?: [number, number]): OutputGeometry | undefined {
+    const d = dims ?? this.srcDims();
     if (!d || this.prefs.aspect === 'source') return undefined;
     const g = outputGeometry(d[0], d[1], 'source', this.prefs.aspect);
     if (g.outW === evenFloor(d[0]) && g.outH === evenFloor(d[1])) return undefined;
@@ -1428,13 +1483,13 @@ export class App {
     // slow motion = every source frame at a LOWER rate: not offered at / above the source rate (it would only drop the
     // sound, or play faster)
     const smBtn = document.querySelector<HTMLButtonElement>('#seg-timing button[data-timing="slowmo"]')!;
-    smBtn.disabled = !ts.slowmoOk || this.exporting;
+    smBtn.disabled = !ts.slowmoOk || this.locked();
     smBtn.title = ts.slowmoOk ? '' : `Slow motion plays every frame at a frame rate below the source’s${src ? ` (${fmtFps(src)} fps)` : ''} — pick a lower rate`;
     $('timing-sm').textContent = slowmoLabel(ts, fmtFps);
     const blur = $('in-blur') as HTMLInputElement;
     const why = this.blurBlocker();
     blur.checked = this.blurActive();
-    blur.disabled = !!why || this.exporting;
+    blur.disabled = !!why || this.locked();
     $('row-blur').classList.toggle('is-disabled', !!why);
     $('blur-sub').textContent = why ?? '180° shutter, traced along the gyro path';
 
@@ -1506,7 +1561,12 @@ export class App {
     $('btn-export-label').textContent = vBusy ? 'Analysing for max smoothness…' : this.replanning() ? 'Re-planning…' : this.sinkKind() === 'fsa' ? 'Stabilize & save…' : 'Stabilize';
   }
 
+  /** settings can't change: an export or a batch is running */
+  private locked(): boolean { return this.exporting || !!this.batch?.running; }
+
   private lockControls(lock: boolean) {
+    // a running batch keeps its settings for every clip: the controls stay locked until it ends
+    lock = lock || !!this.batch?.running;
     for (const id of ['in-smooth', 'in-fov', 'in-horizon', 'in-hstrength', 'in-hlimit', 'in-repair', 'in-fill', 'in-vision', 'btn-play', 'sel-fps', 'in-custom-w', 'in-custom-fps', 'in-blur',
       'btn-lut', 'btn-lut-clear', 'in-lut-on', 'in-lut-preview']) ($(id) as HTMLInputElement).disabled = lock;
     if (!lock && (this.clip?.decodeError || !this.clip?.frames)) ($('btn-play') as HTMLButtonElement).disabled = true;
@@ -1536,8 +1596,24 @@ export class App {
 
   private setBatch(files: File[] | null) {
     this.batch = files && files.length > 1
-      ? { items: files.map(file => ({ file, state: 'waiting' as BatchState })), running: false, cancel: false, dir: null, names: new Set() }
+      ? { items: files.map(file => newItem(file)), running: false, cancel: false, dir: null, names: new Set(), policy: SEQUENTIAL, lane: null, vision: false, t0: 0, baseF: 0 }
       : null;
+    this.renderBatch();
+  }
+
+  /** Remove one clip from the batch before it starts (one left: back to a single clip). */
+  private removeFromBatch(i: number) {
+    const b = this.batch;
+    if (!b || b.running || this.exporting || !b.items[i]) return;
+    const [gone] = b.items.splice(i, 1);
+    this.log(`batch remove ${gone.file.name}`);
+    if (b.items.length < 2) {
+      const last = b.items[0];
+      this.setBatch(null);
+      if (last && last.file !== this.clip?.file) this.openFile(last.file);
+      return;
+    }
+    if (gone.file === this.clip?.file) this.openFile(b.items[Math.min(i, b.items.length - 1)].file);
     this.renderBatch();
   }
 
@@ -1546,6 +1622,16 @@ export class App {
     const c = this.clip;
     return !!c && !this.exporting && !!c.plan && c.appliedPlanId === c.planId && !!c.encoder?.codec && !c.tel?.eisBaked && !c.telError
       && !c.decodeError && !!c.decoder && !!this.outGeo() && this.outFps() > 0 && !this.visionBusy();
+  }
+
+  /** The open clip has finished its analysis: gyro, plan, timing check and (when on) the vision pass. */
+  private analysisSettled(): boolean {
+    const c = this.clip;
+    if (!c) return false;
+    if (c.timecalAsked && !c.timecal) return false;
+    // Max smoothness wanted: the pass must have run (or failed) before the export
+    if (this.params.vision && this.batch?.vision && (c.vision.state === 'idle' || this.visionBusy())) return false;
+    return true;
   }
 
   /** Why the current clip can't be stabilized at all (null = it can, or it is not known yet). */
@@ -1559,16 +1645,48 @@ export class App {
     return null;
   }
 
-  private async until(pred: () => boolean, timeoutMs: number): Promise<boolean> {
+  /** Wait until `pred` holds (true), or the batch is stopped / the time runs out (false). */
+  private async until(pred: () => boolean, timeoutMs: number, ignoreCancel = false): Promise<boolean> {
     const t0 = performance.now();
     while (!pred()) {
-      if (this.batch?.cancel || performance.now() - t0 > timeoutMs) return false;
-      await new Promise(r => setTimeout(r, 250));
+      if ((!ignoreCancel && this.batch?.cancel) || performance.now() - t0 > timeoutMs) return false;
+      await new Promise(r => setTimeout(r, 200));
     }
     return true;
   }
 
-  /** Export every clip of the batch in turn (whole clips, the current stabilization and export settings). */
+  private batchT(): number { return this.batch ? (performance.now() - this.batch.t0) / 1000 : 0; }
+
+  /** Analysis progress of the clip the page itself is analysing for the batch (sequential mode). */
+  private batchMainProgress(fa: number) {
+    const b = this.batch;
+    if (!b?.running) return;
+    const it = b.items.find(i => i.state === 'analysing' && i.lane === 'main' && i.file === this.clip?.file);
+    if (it) { it.fa = Math.max(it.fa, fa); this.renderBatchSoon(); }
+  }
+
+  /** The batch falls back to one clip after another (and drops its look-ahead lane once nothing depends on it). */
+  private batchSequential(why: string) {
+    const b = this.batch;
+    if (!b || b.policy.ahead === 0) return;
+    b.policy = { ...SEQUENTIAL, reason: `sequential after a problem in the look-ahead lane (${why})` };
+    this.log(`batch policy -> ${b.policy.reason}`);
+    // (clips the lane analysed already keep their own analysis worker: they still export)
+    if (!b.items.some(i => i.lane === 'prep' && i.state === 'analysing')) this.dropLane();
+  }
+
+  private dropLane() {
+    const b = this.batch;
+    if (!b?.lane) return;
+    b.lane.dispose();
+    b.lane = null;
+  }
+
+  /**
+   * Stabilize every clip of the batch with the current settings (whole clips). Pipelined: while one clip exports in
+   * the page's engine, the next is analysed (gyro, plan, timing, Max smoothness) in a look-ahead lane — see
+   * batchsched.ts for the policy and the order. Any problem in that lane: the rest runs one clip after another.
+   */
   async runBatch() {
     const b = this.batch;
     if (!b || b.running || this.exporting) return;
@@ -1578,50 +1696,197 @@ export class App {
       try { b.dir = await (window as any).showDirectoryPicker({ id: 'stillpoint-batch', mode: 'readwrite' }); }
       catch (e) { if ((e as DOMException).name === 'AbortError') return; this.toast('Couldn’t open the folder picker — the files will download instead.'); }
     }
-    b.running = true; b.cancel = false; b.names.clear();
-    for (const it of b.items) if (it.state !== 'done' && it.state !== 'skipped') { it.state = 'waiting'; it.note = undefined; }
-    this.log(`batch start ${b.items.length} clips`);
+    const q = new URLSearchParams(location.search);
+    b.running = true; b.cancel = false; b.names.clear(); b.t0 = performance.now(); b.seconds = undefined;
+    for (const it of b.items) if (it.state !== 'done' && it.state !== 'skipped') Object.assign(it, newItem(it.file));
+    b.vision = !!this.params.vision && q.get('sp_vision') !== 'off';
+    this.pause();
+    this.lockControls(true);
+    // the open clip is analysed already: its export can start at once
+    const cur = b.items.find(i => i.file === this.clip?.file && i.state === 'waiting');
+    let finishCur = false;
+    if (cur && this.exportReady() && this.analysisSettled()) { cur.state = 'ready'; cur.lane = 'main'; cur.fa = 1; cur.t = { a0: 0, a1: 0 }; }
+    else if (cur && !this.clipBlocker() && !this.exporting) finishCur = true; // still analysing (e.g. Max smoothness): let it finish
+    b.baseF = this.batchFraction().f;
+    const nav = navigator as Navigator & { deviceMemory?: number };
+    b.policy = choosePolicy({ cores: nav.hardwareConcurrency, memoryGB: nav.deviceMemory, webgpu: !!this.debug.gpu?.webgpu,
+      softwareDecode: !!this.clip?.decoder?.software, vision: b.vision, force: q.get('sp_batch') });
+    b.lane = null;
+    if (b.policy.ahead > 0 && b.items.filter(i => i.state === 'waiting').length > 0) {
+      const lane = new PrepLane(newAnalysisWorker, () => ++this.planSeq, s => this.log(s));
+      const debug: EngineDebug = {};
+      if (q.get('sp_fault')) debug.fault = q.get('sp_fault')!;
+      if (q.get('sp_stall')) debug.stallMs = Math.max(500, +q.get('sp_stall')! || 0);
+      if (await lane.init(debug)) b.lane = lane;
+      else { lane.dispose(); b.policy = { ...SEQUENTIAL, reason: 'sequential: the look-ahead lane has no WebGPU' }; }
+    }
+    this.log(`batch start ${b.items.length} clips · ${b.policy.reason}${b.vision ? ' · max smoothness' : ''}`);
     try { this.wakeLock = await (navigator as any).wakeLock?.request('screen') ?? null; } catch { this.wakeLock = null; }
     this.renderBatch();
-    for (const it of b.items) {
+    const tasks = new Set<Promise<void>>();
+    const run = (p: Promise<void>) => { const t = p.catch(e => { console.error(e); this.log(`batch task error ${(e as Error).message}`); }).finally(() => tasks.delete(t)); tasks.add(t); };
+    if (finishCur && cur) run(this.batchAnalyseHere(cur, false));
+    for (;;) {
       if (b.cancel) break;
-      if (it.state === 'done' || it.state === 'skipped') continue;
-      it.state = 'opening'; this.renderBatch();
-      if (this.clip?.file !== it.file || this.clipBlocker()) {
-        this.showCard('export');
-        this.openFile(it.file);
+      const d = decide(b.items, b.policy);
+      // (the export starts first: it adopts the lane's analysed clip before the lane takes the next one)
+      if (d.export !== null) run(this.batchExport(b.items[d.export]));
+      if (d.analyse !== null) {
+        const it = b.items[d.analyse];
+        run(b.lane && b.policy.ahead > 0 ? this.batchPrep(it, b.lane) : this.batchAnalyseHere(it));
       }
-      // wait for gyro + plan (+ the vision pass when it is on) and the encoder
-      it.state = 'preparing'; this.renderBatch();
-      const ready = await this.until(() => this.exportReady() || !!this.clipBlocker(), 3 * 3600e3);
-      if (b.cancel) { it.state = 'cancelled'; break; }
-      const why = this.clipBlocker();
-      if (!ready || why) {
-        it.state = why && /gyro|EIS|decoded/.test(why) ? 'skipped' : 'failed';
-        it.note = why ?? 'timed out preparing';
-        this.log(`batch ${it.file.name} ${it.state}: ${it.note}`);
-        this.debug.error = undefined;
-        this.renderBatch();
-        continue;
-      }
-      it.state = 'exporting'; this.renderBatch();
-      const started = await this.startExport(b.dir);
-      if (!started) { it.state = 'failed'; it.note = this.debug.error ?? 'export did not start'; this.debug.error = undefined; this.renderBatch(); continue; }
-      await this.until(() => this.debug.exportState !== 'running', 24 * 3600e3);
-      if (b.cancel && this.exporting) { this.postEngine({ type: 'cancel' }); await this.until(() => !this.exporting, 60e3); }
-      const st = this.debug.exportState;
-      if (st === 'done') { it.state = 'done'; it.out = this.debug.result?.name; it.note = this.debug.result ? fmtBytes(this.debug.result.bytes) : undefined; }
-      else if (b.cancel || st === 'idle') { it.state = 'cancelled'; }
-      else { it.state = 'failed'; it.note = this.debug.error; this.debug.error = undefined; }
-      this.log(`batch ${it.file.name} ${it.state}${it.out ? ' -> ' + it.out : ''}`);
-      this.renderBatch();
+      if (d.export === null && d.analyse === null && !tasks.size) break;
+      await Promise.race([...tasks, new Promise(r => setTimeout(r, 300))]);
     }
-    for (const it of b.items) if (it.state === 'waiting' || it.state === 'opening' || it.state === 'preparing') it.state = 'cancelled';
+    if (b.cancel) {
+      b.lane?.cancel();
+      if (this.exporting) this.postEngine({ type: 'cancel' });
+      if (this.clip?.vision.state === 'running') this.postEngine({ type: 'vision-cancel' });
+    }
+    await Promise.race([Promise.all([...tasks]), new Promise(r => setTimeout(r, 90e3))]);
+    for (const it of b.items) {
+      if (!isFinished(it.state)) it.state = 'cancelled';
+      if (it.prep) { it.prep.worker.terminate(); it.prep = undefined; } // analysed, never exported
+    }
+    this.dropLane();
     b.running = false;
+    b.seconds = this.batchT();
+    document.title = 'Stillpoint — stabilize DJI footage in your browser';
     this.releaseWakeLock();
+    this.lockControls(false);
+    this.updateExportButton();
     const done = b.items.filter(i => i.state === 'done').length;
-    this.log(`batch end ${done}/${b.items.length} done`);
-    this.toast(b.cancel ? `Batch stopped — ${done} of ${b.items.length} exported.` : `Batch finished — ${done} of ${b.items.length} exported.`);
+    this.log(`batch end ${done}/${b.items.length} done in ${b.seconds.toFixed(1)} s`);
+    this.toast(b.cancel ? `Batch stopped — ${done} of ${b.items.length} exported.` : `Batch finished — ${done} of ${b.items.length} exported in ${fmtDuration(b.seconds)}.`);
+    this.renderBatch();
+  }
+
+  /** Analyse a clip in the look-ahead lane (while the page exports another). */
+  private async batchPrep(it: BatchItem, lane: PrepLane) {
+    const b = this.batch!;
+    it.state = 'analysing'; it.lane = 'prep'; it.fa = 0; it.t.a0 = this.batchT();
+    this.renderBatch();
+    const q = new URLSearchParams(location.search);
+    let visionRange: [number, number] | undefined;
+    const rng = q.get('sp_vision_range');
+    if (rng) { const [a, z] = rng.split(':').map(Number); if (Number.isFinite(a) && Number.isFinite(z)) visionRange = [a, z]; }
+    let fold: Record<string, number> | undefined;
+    try { const f = q.get('sp_vision_fold'); if (f) fold = JSON.parse(f); } catch { /* ignore */ }
+    const r = await lane.prepare({
+      file: it.file, gen: ++this.genSeq, params: { ...this.params }, output: (w, h) => this.planOutput([w, h]),
+      vision: b.vision, timecal: q.get('sp_timecal') !== 'off', visionRange, fold,
+    }, fa => { it.fa = fa; this.renderBatchSoon(); });
+    it.t.a1 = this.batchT();
+    this.log(`batch lane ${it.file.name}: ${r.ok ? `analysed in ${r.seconds.toFixed(1)} s (vision ${r.vision.state})` : `${r.kind}: ${r.reason}`}`);
+    if (b.cancel) { it.state = 'cancelled'; this.renderBatch(); return; }
+    if (r.ok) {
+      it.prep = r; it.state = 'ready'; it.fa = 1;
+      if (lane.degraded) this.batchSequential('its video decoder fell back to software');
+    } else if (r.kind === 'skip' || r.kind === 'fail') {
+      it.state = r.kind === 'skip' ? 'skipped' : 'failed'; it.note = r.reason;
+    } else {
+      // the lane's own problem: this clip is analysed again by the page, and the rest goes one after another
+      it.state = 'waiting'; it.lane = undefined; it.fa = 0; it.t = {};
+      this.batchSequential(lane.fatal ?? r.reason);
+    }
+    if (b.policy.ahead === 0) this.dropLane();
+    this.renderBatch();
+  }
+
+  /** Analyse a clip in the page itself (sequential mode): open it and wait for gyro, plan, timing and vision. */
+  private async batchAnalyseHere(it: BatchItem, open = true) {
+    it.state = 'analysing'; it.lane = 'main'; it.fa = 0; it.t.a0 = this.batchT();
+    this.renderBatch();
+    if (open) {
+      this.showCard('export');
+      this.debug.error = undefined;
+      this.openFile(it.file);
+    }
+    const ok = await this.until(() => (this.exportReady() && this.analysisSettled()) || !!this.clipBlocker(), 3 * 3600e3);
+    it.t.a1 = this.batchT();
+    if (this.batch?.cancel) { it.state = 'cancelled'; this.renderBatch(); return; }
+    const why = this.clipBlocker();
+    if (!ok || why) {
+      it.state = why && isSkipReason(why) ? 'skipped' : 'failed';
+      it.note = why ?? 'timed out preparing';
+      this.debug.error = undefined;
+      this.log(`batch ${it.file.name} ${it.state}: ${it.note}`);
+    } else { it.state = 'ready'; it.fa = 1; }
+    this.renderBatch();
+  }
+
+  /** Take over a clip analysed by the look-ahead lane: its analysis worker (telemetry + vision correction) becomes
+   *  the page's, and the page's engine opens the clip and gets the final plan. */
+  private adopt(it: BatchItem) {
+    const b = this.batch!, p = it.prep!;
+    const mine = this.analysis;
+    this.bindAnalysis(p.worker);
+    if (b.lane) b.lane.giveSpare(mine); else mine.terminate();
+    this.showCard('export');
+    this.resetClip(it.file);
+    this.gen = p.gen;
+    const c = this.clip!;
+    c.info = p.info;
+    c.video = p.info.tracks.find(t => t.kind === 'video' && !!t.codecString && (t.width ?? 0) >= 320) ?? p.info.tracks.find(t => t.kind === 'video');
+    c.audio = p.info.tracks.find(t => t.kind === 'audio' && t.sampleCount > 0);
+    c.tel = p.tel;
+    // (no calibration in the lane = none wanted for this clip: the page won't ask for one either)
+    c.timecalAsked = !!p.timecal;
+    c.timecal = p.timecal;
+    c.vision = { state: p.vision.state, id: ++this.visionSeq, message: p.vision.message, stats: p.vision.stats, diag: p.vision.diag, seconds: p.vision.seconds };
+    this.debug.clip = { ...this.debug.clip!, telemetry: p.tel, timecal: p.timecal };
+    if (c.video?.width && c.video.height) this.setAspect(c.video.width / c.video.height);
+    this.log(`batch adopt ${it.file.name} gen ${p.gen}`);
+    this.postEngine({ type: 'open', file: it.file, info: p.info });
+    this.renderBadge();
+    this.renderFacts();
+    this.renderVision();
+    this.renderExportOptions();
+    this.requestPlan(true);
+    it.prep = undefined;
+  }
+
+  /** Export one clip in the page's engine (adopting it from the lane first when it was analysed there). */
+  private async batchExport(it: BatchItem) {
+    const b = this.batch!;
+    it.state = 'exporting'; it.fe = 0; it.t.e0 = this.batchT();
+    if (it.lane === 'prep' && it.prep) this.adopt(it);
+    else if (this.clip?.file !== it.file) { it.state = 'waiting'; it.lane = undefined; return; } // (can't happen: re-analyse)
+    this.renderBatch();
+    // the engine opens the clip and applies the final plan; the encoder is probed
+    const ok = await this.until(() => (this.exportReady() && this.analysisSettled()) || !!this.clipBlocker(), 600e3);
+    if (b.cancel) { it.state = 'cancelled'; this.renderBatch(); return; }
+    const why = this.clipBlocker();
+    if (!ok || why) {
+      it.state = why && isSkipReason(why) ? 'skipped' : 'failed';
+      it.note = why ?? 'timed out opening the clip for export';
+      this.debug.error = undefined;
+      it.t.e1 = this.batchT();
+      this.log(`batch ${it.file.name} ${it.state}: ${it.note}`);
+      this.renderBatch();
+      return;
+    }
+    const lanesBusy = () => !!b.lane && b.items.some(i => i.state === 'analysing' && i.lane === 'prep');
+    let overlapped = lanesBusy();
+    const started = await this.startExport(b.dir);
+    if (!started) { it.state = 'failed'; it.note = this.debug.error ?? 'export did not start'; this.debug.error = undefined; it.t.e1 = this.batchT(); this.renderBatch(); return; }
+    await this.until(() => { overlapped ||= lanesBusy(); return this.debug.exportState !== 'running'; }, 24 * 3600e3);
+    if (b.cancel && this.exporting) { this.postEngine({ type: 'cancel' }); await this.until(() => !this.exporting, 60e3, true); }
+    const st = this.debug.exportState;
+    it.t.e1 = this.batchT();
+    if (st === 'done') { it.state = 'done'; it.fe = 1; it.out = this.debug.result?.name; it.note = this.debug.result ? fmtBytes(this.debug.result.bytes) : undefined; }
+    else if (b.cancel || st === 'idle') { it.state = 'cancelled'; }
+    else if (!it.retried && overlapped && !this.debug.fileUnavailable) {
+      // it failed while the look-ahead lane was decoding too: try once more on its own, and go sequential
+      this.log(`batch ${it.file.name} export failed next to the lane (${this.debug.error}) — retrying on its own`);
+      it.retried = true;
+      this.batchSequential('an export failed while it ran');
+      this.debug.error = undefined; this.debug.exportState = 'idle';
+      this.showCard('export');
+      it.state = 'ready'; it.lane = 'main'; it.fe = 0;
+    }
+    else { it.state = 'failed'; it.note = this.debug.error; this.debug.error = undefined; }
+    this.log(`batch ${it.file.name} ${it.state}${it.out ? ' -> ' + it.out : ''}`);
     this.renderBatch();
   }
 
@@ -1629,27 +1894,59 @@ export class App {
     const b = this.batch;
     if (!b?.running) return;
     b.cancel = true;
+    b.lane?.cancel();
     if (this.exporting) this.postEngine({ type: 'cancel' });
     this.renderBatch();
+  }
+
+  private batchFraction(): { f: number; etaS: number } {
+    const b = this.batch;
+    if (!b) return { f: 0, etaS: NaN };
+    return batchProgress(b.items.map(i => ({ state: i.state, weight: i.file.size, fa: i.fa, fe: i.fe })), b.vision, this.batchT(), b.baseF);
+  }
+
+  /** renderBatch, at most ~4 times a second (progress messages come much faster) */
+  private renderBatchSoon() {
+    if (this.batchRenderTimer) return;
+    this.batchRenderTimer = window.setTimeout(() => { this.batchRenderTimer = 0; this.renderBatch(); }, 250);
   }
 
   private renderBatch() {
     const b = this.batch;
     const card = $('card-batch');
     card.hidden = !b;
-    this.debug.batch = b ? { running: b.running, items: b.items.map(i => ({ name: i.file.name, state: i.state, note: i.note, out: i.out })) } : null;
-    if (!b) return;
-    const label: Record<BatchState, string> = { waiting: 'Waiting', opening: 'Opening…', preparing: 'Analysing…', exporting: 'Exporting…',
+    if (!b) { this.debug.batch = null; return; }
+    const prog = b.running || b.seconds !== undefined ? this.batchFraction() : undefined;
+    const itemF = (i: BatchItem) => batchProgress([{ state: i.state, weight: 1, fa: i.fa, fe: i.fe }], b.vision, 0).f;
+    this.debug.batch = {
+      running: b.running, policy: b.policy, progress: prog, seconds: b.seconds,
+      items: b.items.map(i => ({ name: i.file.name, state: i.state, note: i.note, out: i.out, f: itemF(i), lane: i.lane, t: { ...i.t } })),
+    };
+    const label: Record<BatchState, string> = { waiting: 'Waiting', analysing: 'Analysing', ready: 'Analysed · up next', exporting: 'Exporting',
       done: 'Done', failed: 'Failed', skipped: 'Skipped', cancelled: 'Cancelled' };
+    const idle = !b.running && !this.exporting;
     $('batch-list').innerHTML = b.items.map((it, i) => {
       const cur = it.file === this.clip?.file;
-      const note = it.note ? ` · ${it.note}` : '';
+      const pct = it.state === 'analysing' ? Math.round(it.fa * 100) : it.state === 'exporting' ? Math.round(it.fe * 100) : -1;
+      const text = label[it.state] + (pct >= 0 ? ` ${pct}%` : '') + (it.note ? ` · ${it.note}` : '');
+      const bar = it.state === 'analysing' || it.state === 'exporting' ? `<span class="batch-bar"><b style="width:${Math.max(0, pct)}%"></b></span>` : '';
+      const rm = idle ? `<button type="button" class="batch-remove" aria-label="Remove ${esc(it.file.name)} from the batch" title="Remove from the batch">×</button>` : '';
       return `<li data-i="${i}" data-state="${it.state}" class="${cur ? 'is-current' : ''}" title="${esc(it.file.name)}${b.running ? '' : ' — click to open'}">`
-        + `<i></i><span class="batch-name">${esc(it.file.name)}</span><span class="batch-state">${esc(label[it.state] + note)}</span></li>`;
+        + `<i></i><span class="batch-name">${esc(it.file.name)}</span><span class="batch-state" title="${esc(text)}">${esc(text)}</span>${rm}${bar}</li>`;
     }).join('');
     const done = b.items.filter(i => i.state === 'done').length;
     const size = b.items.reduce((s, i) => s + i.file.size, 0);
     $('batch-summary').textContent = b.running ? `${done} of ${b.items.length} done` : `${b.items.length} clips · ${fmtBytes(size)}`;
+    const ov = $('batch-overall');
+    ov.hidden = !prog;
+    if (prog) {
+      const pct = Math.floor(prog.f * 100);
+      ($('batch-overall-bar') as HTMLElement).style.width = `${(prog.f * 100).toFixed(1)}%`;
+      $('batch-overall-track').setAttribute('aria-valuenow', String(pct));
+      $('batch-overall-text').textContent = b.running
+        ? `${pct}% · ${Number.isFinite(prog.etaS) ? fmtEta(prog.etaS) : 'estimating time left…'}`
+        : `Finished in ${fmtDuration(b.seconds ?? 0)} · ${done} of ${b.items.length} exported`;
+    }
     const run = $('btn-batch-run') as HTMLButtonElement;
     run.hidden = b.running;
     const left = b.items.filter(i => i.state !== 'done' && i.state !== 'skipped').length;
@@ -1657,19 +1954,21 @@ export class App {
     run.textContent = left === b.items.length ? `Stabilize all ${b.items.length} clips` : left ? `Stabilize the other ${left}` : 'All exported';
     $('btn-batch-cancel').hidden = !b.running;
     $('btn-batch-clear').hidden = b.running;
+    const how = b.policy.ahead > 0 ? ' The next clip is analysed while one exports.' : '';
     $('batch-note').textContent = b.running
-      ? (b.dir ? `Saving into “${b.dir.name}”. Keep this tab open.` : 'Each finished clip downloads. Keep this tab open.')
-      : 'Set up the stabilization and export on this clip — every clip is exported whole with the same settings.';
+      ? (b.dir ? `Saving into “${b.dir.name}”.` : 'Each finished clip downloads.') + how + ' Keep this tab open.'
+      : 'Set up the stabilization and export on this clip — every clip is exported whole with the same settings. × removes a clip.';
+    if (b.running) document.title = `${prog ? Math.floor(prog.f * 100) : 0}% · batch · Stillpoint`;
   }
 
   // ───────────────────────── colour LUT ─────────────────────────
 
   private bindLut() {
     const input = $('in-lut') as HTMLInputElement;
-    $('btn-lut').addEventListener('click', () => { if (!this.exporting) input.click(); });
+    $('btn-lut').addEventListener('click', () => { if (!this.locked()) input.click(); });
     input.addEventListener('change', () => { const f = input.files?.[0]; input.value = ''; if (f) void this.loadLutFile(f); });
     $('btn-lut-clear').addEventListener('click', () => {
-      if (this.exporting) return;
+      if (this.locked()) return;
       this.lut = null; this.lutError = null;
       void lutStore(null);
       this.applyLut();
@@ -1832,6 +2131,7 @@ export class App {
         }
       } catch { /* estimate unavailable: go ahead */ }
     }
+    const prevOut = this.batch?.running ? this.debug.result?.name : undefined;
     this.exporting = true;
     this.debug.exportState = 'running';
     this.debug.result = undefined; this.debug.error = undefined;
@@ -1844,6 +2144,8 @@ export class App {
     this.renderProgress({ phase: 'starting', done: 0, total: this.outLength().frames, fps: 0, etaS: NaN, elapsedS: 0, bytes: 0 });
     $('viewer').classList.remove('no-split');
     const settings: import('../io/protocol').ExportSettings = {
+      // a batch keeps the previous clip's file in browser storage: its download may still be reading it
+      keepOpfs: prevOut,
       bitrate: this.bitrate(), prefer: this.prefs.codec, first: c.inP, last: c.outP, includeAudio: true, sink,
       output: { size: this.sizeChoice(), aspect: this.prefs.aspect, fps: this.fpsChoice(), timing: this.timing().timing, motionBlur: this.blurActive() },
     };
@@ -1921,6 +2223,14 @@ async function lutStore(v?: { name: string; text: string } | null): Promise<{ na
     await w.close();
     return v;
   } catch { return null; }
+}
+
+function newAnalysisWorker(): Worker {
+  return new Worker(new URL('../io/analysis.worker.ts', import.meta.url), { type: 'module', name: 'stillpoint-analysis' });
+}
+
+function newItem(file: File): BatchItem {
+  return { file, state: 'waiting', fa: 0, fe: 0, t: {} };
 }
 
 function esc(s: string): string {

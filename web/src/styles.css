@@ -440,6 +440,19 @@ input[type="range"]:disabled { opacity: 0.45; cursor: default; }
 .batch-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
 .batch-state { flex: none; max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text3); font-variant-numeric: tabular-nums; }
 .batch-list li[data-state="failed"] .batch-state { color: #ffc2bb; }
+.batch-list li[data-state="analysing"] i, .batch-list li[data-state="exporting"] i { background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.batch-list li[data-state="ready"] i { background: var(--accent); }
+.batch-list li[data-state="skipped"] .batch-state { color: var(--text2); }
+.batch-list li .batch-row { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1 1 auto; }
+.batch-list li { flex-wrap: wrap; }
+.batch-bar { flex: 0 0 calc(100% - 16px); height: 2px; margin: 2px 0 0 16px; border-radius: 2px; background: rgba(255, 255, 255, 0.07); overflow: hidden; }
+.batch-bar b { display: block; height: 100%; background: var(--accent); transition: width 0.3s linear; }
+.batch-list li[data-state="analysing"] .batch-bar b { opacity: 0.6; }
+.batch-remove { flex: none; width: 20px; height: 20px; border: 0; border-radius: 5px; background: transparent; color: var(--text3); font-size: 15px; line-height: 1; cursor: pointer; padding: 0; }
+.batch-remove:hover, .batch-remove:focus-visible { background: rgba(255, 255, 255, 0.08); color: var(--text); }
+.batch-overall { display: grid; gap: 6px; margin-top: 10px; font-size: 12px; color: var(--text2); }
+.batch-overall-bar { height: 4px; border-radius: 3px; background: rgba(255, 255, 255, 0.08); overflow: hidden; }
+.batch-overall-bar i { display: block; height: 100%; width: 0; background: var(--accent); transition: width 0.3s linear; }
 .batch-note { margin: 10px 0 12px; }
 .batch-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
 .lut-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
